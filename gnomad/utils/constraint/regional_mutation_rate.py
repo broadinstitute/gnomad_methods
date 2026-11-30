@@ -744,14 +744,15 @@ def screen_regional_mutation_rate_features(
     """
     Test each feature of each context on its own for an association with the label.
 
-    This is the univariate screen of Gnocchi's feature selection. For each context and
-    each of its features, an unpenalized logistic model of the label on that feature
-    alone, standardized (ddof=0), is fit on the context's rows where the label and that
-    feature are defined, so a row missing another feature still counts. The Wald test
-    of the feature's coefficient gives its standard error, from the inverse of the
-    Hessian of the summed log loss at the fit, and its two-sided p-value. All the fits
-    are made together, with one pass over the rows per Newton step, so ``ht`` should
-    be read from disk or checkpointed.
+    This is the univariate screen of Gnocchi's feature selection (`its code
+    <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L31-L68>`_).
+    For each context and each of its features, an unpenalized logistic model of the
+    label on that feature alone, standardized (ddof=0), is fit on the context's rows
+    where the label and that feature are defined, so a row missing another feature
+    still counts. The Wald test of the feature's coefficient gives its standard error,
+    from the inverse of the Hessian of the summed log loss at the fit, and its
+    two-sided p-value. All the fits are made together, with one pass over the rows
+    per Newton step, so ``ht`` should be read from disk or checkpointed.
 
     A fit that doesn't converge, for instance because the feature separates the
     labels, has a missing ``se`` and ``p_value``, so a cutoff on the p-value never

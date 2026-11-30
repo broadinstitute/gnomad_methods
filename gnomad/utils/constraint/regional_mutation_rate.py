@@ -62,6 +62,16 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
 
+_LSTSQ_RCOND = 1e-10
+"""
+Relative cutoff below which a Hessian's singular values count as 0 in a Newton step.
+
+NumPy's default, about ``k * eps``, sits at the rounding in a Hessian summed over many
+rows, so with collinear features the rank changed from step to step with how the rows
+were summed: steps moved along a direction with no curvature, or a rank that fell
+marked the fit separated.
+"""
+
 _MODEL_EXPR_TYPE = hl.tstruct(
     positions=hl.tarray(hl.tint32),
     mean=hl.tarray(hl.tfloat64),
@@ -378,9 +388,10 @@ def _newton_sums(
     Sum each group's log loss, gradient, and Hessian terms at its current model.
 
     With ``v = [1, z]`` for a row's standardized features and ``p`` its predicted
-    probability, ``g`` sums ``(label - p) * v``, ``h`` sums ``p * (1 - p) * v * v^T``
-    (flattened), and ``loss`` sums the log loss, in one pass over ``ht``.
-    ``n_saturated`` counts the rows whose ``p`` is numerically 0 or 1.
+    probability, ``g`` sums ``(label - p) * v``, ``h`` sums the upper triangle of the
+    symmetric ``p * (1 - p) * v * v^T`` (flattened row by row), and ``loss`` sums the
+    log loss, in one pass over ``ht``. ``n_saturated`` counts the rows whose ``p`` is
+    numerically 0 or 1.
 
     :param ht: Complete training rows (:func:`_complete_training_rows`) with a
         ``group`` field.
@@ -392,6 +403,7 @@ def _newton_sums(
     z = _standardized_expr(ht.x, model_expr)
     eta = _linear_predictor_expr(z, model_expr)
     p = hl.expit(eta)
+    w = p * (1 - p)
     # The leading 1 is the intercept's term.
     v = hl.array([1.0]).extend(z)
 
@@ -403,9 +415,15 @@ def _newton_sums(
                 ht.group,
                 hl.struct(
                     g=hl.agg.array_sum(v.map(lambda a: a * (ht.label - p))),
+                    # The Hessian is symmetric, so only its upper triangle is summed,
+                    # which nearly halves the products per row.
                     h=hl.agg.array_sum(
                         hl.flatten(
-                            v.map(lambda a: v.map(lambda b: p * (1 - p) * a * b))
+                            hl.range(hl.len(v)).map(
+                                lambda i: hl.range(i, hl.len(v)).map(
+                                    lambda j: w * v[i] * v[j]
+                                )
+                            )
                         )
                     ),
                     loss=hl.agg.sum(_log_loss_expr(ht.label, eta)),
@@ -418,6 +436,20 @@ def _newton_sums(
     )
 
 
+def _hessian_from_sums(h: List[float], k: int) -> np.ndarray:
+    """
+    Get the full symmetric Hessian from the upper triangle :func:`_newton_sums` sums.
+
+    :param h: Upper triangle of the Hessian, flattened row by row.
+    :param k: Number of rows (and columns) of the Hessian.
+    :return: The ``k`` by ``k`` Hessian.
+    """
+    hess = np.zeros((k, k))
+    hess[np.triu_indices(k)] = h
+
+    return hess + np.triu(hess, 1).T
+
+
 def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
     """
     Take one step of Newton's method, with step halving, on a model's mean log loss.
@@ -426,8 +458,10 @@ def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
     the step overshot, so the model goes back and takes half of it. Otherwise the
     next Newton step is taken from the current coefficients. The step is solved by
     least squares, so collinear features, which leave the Hessian singular, still
-    give the smallest step that solves it. The model has converged when a step, full
-    or halved, changes no coefficient by more than ``tol``; a halved step that small
+    give the smallest step that solves it. Singular values below
+    :data:`_LSTSQ_RCOND` of the largest count as 0, so rounding in the summed
+    Hessian doesn't decide its rank. The model has converged when a step, full or
+    halved, changes no coefficient by more than ``tol``; a halved step that small
     means no step along the Newton direction lowers the loss by more than its
     rounding.
 
@@ -454,11 +488,11 @@ def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
         model["converged"] = bool(np.max(np.abs(model["step"])) < tol)
     else:
         grad = -np.array(sums.g) / model["n"]
-        hess = np.array(sums.h).reshape(k, k) / model["n"]
+        hess = _hessian_from_sums(sums.h, k) / model["n"]
         model["objective"] = objective
         model["n_saturated"] = sums.n_saturated
         model["start"] = beta
-        model["step"], _, rank, _ = np.linalg.lstsq(hess, grad, rcond=None)
+        model["step"], _, rank, _ = np.linalg.lstsq(hess, grad, rcond=_LSTSQ_RCOND)
         model.setdefault("first_rank", rank)
         model["separated"] = model.get("separated", False) or rank < model["first_rank"]
         model["converged"] = bool(np.max(np.abs(model["step"])) < tol)

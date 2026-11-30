@@ -15,7 +15,11 @@ from gnomad.utils.constraint import (
     regional_mutation_rate_expr,
     regional_mutation_rate_normalization_factors_agg_expr,
 )
-from gnomad.utils.constraint.regional_mutation_rate import _newton_update, logger
+from gnomad.utils.constraint.regional_mutation_rate import (
+    _hessian_from_sums,
+    _newton_update,
+    logger,
+)
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -348,6 +352,35 @@ class TestFitRegionalMutationRateModels:
             list(_predict(without_c, x[:, :2]))
         )
 
+    def test_collinear_features_in_one_partition(self) -> None:
+        """
+        Test that collinear features converge when all their rows share a partition.
+
+        Summed over 5,000 rows in one partition, the Hessian's rounding along the
+        direction with no curvature was large enough for NumPy's default cutoff to
+        count it as curvature, so this fit didn't converge.
+        """
+        rng = np.random.default_rng(1)
+        a, b = rng.normal(size=5000), rng.normal(size=5000)
+        y = rng.random(5000) < _expit(-2 + 0.5 * a - 0.3 * b)
+        rows = [
+            {
+                "y": int(y_i),
+                "a": float(a_i),
+                "b": float(b_i),
+                "c": float(a_i + b_i),
+                "context": "AAA",
+            }
+            for y_i, a_i, b_i in zip(y, a, b)
+        ]
+        ht = hl.Table.parallelize(rows, ROW_TYPE, n_partitions=1)
+        model = _models(
+            fit_regional_mutation_rate_models(
+                prepare_regional_mutation_rate_training_ht(ht, ["a", "b", "c"])
+            )
+        )["AAA"]
+        assert model.converged
+
     def test_separated_labels(self, caplog: pytest.LogCaptureFixture) -> None:
         """
         Test that a fit whose features separate the labels is flagged and logged.
@@ -544,6 +577,18 @@ class TestFitRegionalMutationRateModels:
                 assert models[context][field] == pytest.approx(alone[field])
 
 
+class TestHessianFromSums:
+    """Test the _hessian_from_sums function."""
+
+    def test_mirrors_the_upper_triangle(self) -> None:
+        """Test that the upper triangle, row by row, fills both triangles."""
+        assert _hessian_from_sums([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3).tolist() == [
+            [1.0, 2.0, 3.0],
+            [2.0, 4.0, 5.0],
+            [3.0, 5.0, 6.0],
+        ]
+
+
 class TestNewtonUpdate:
     """Test the step halving in _newton_update."""
 
@@ -564,10 +609,14 @@ class TestNewtonUpdate:
     def _sums(
         model: dict, objective: float, h: Optional[List[float]] = None
     ) -> hl.Struct:
-        """Return sums whose loss gives the model this mean log loss."""
+        """
+        Return sums whose loss gives the model this mean log loss.
+
+        ``h`` is the upper triangle of the summed Hessian, row by row.
+        """
         return hl.Struct(
             g=[1.0, -2.0],
-            h=h or [300.0, 0.0, 0.0, 400.0],
+            h=h or [300.0, 0.0, 400.0],
             loss=model["n"] * objective,
             n_saturated=0,
         )
@@ -665,9 +714,24 @@ class TestNewtonUpdate:
         the direction the Hessian has no curvature in.
         """
         model = self._model()
-        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 0.0, 0.0]), 1e-8)
+        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 0.0]), 1e-8)
         assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
         # Singular from the first step, as with collinear features: not separation.
+        assert not model["separated"]
+
+    def test_rounding_noise_does_not_change_the_rank(self) -> None:
+        """
+        Test that rounding along a direction with no curvature is not curvature.
+
+        Summed over many rows, a collinear Hessian has rounding of about 1e-15 of its
+        largest value along that direction, varying from step to step. NumPy's
+        default cutoff counted it: the step moved far along the direction, and when
+        the rounding vanished the rank fell, marking the fit separated.
+        """
+        model = self._model()
+        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 3e-13]), 1e-8)
+        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
+        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
         assert not model["separated"]
 
     def test_full_step_below_tol_has_converged(self) -> None:
@@ -700,7 +764,7 @@ class TestNewtonUpdate:
         model = self._model()
         _newton_update(model, self._sums(model, 0.4), 1e-8)
         assert not model["separated"]
-        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0, 0.0]), 1e-8)
+        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
         assert model["separated"]
 
     def test_step_halved_below_tol_has_converged(self) -> None:

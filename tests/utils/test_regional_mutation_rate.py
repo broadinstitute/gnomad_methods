@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Union
 import hail as hl
 import numpy as np
 import pytest
+import scipy.stats
 import statsmodels.api as sm
 
 from gnomad.utils.constraint import (
@@ -33,6 +34,14 @@ ROW_TYPE = hl.tstruct(
     fold=hl.tstr,
 )
 """Row type of the test training Tables."""
+
+GRADIENT_TOL = {"fit_regularized": 1e-5, "newton": 1e-12}
+"""
+How close to 0 the gradient of the mean log loss is at an unpenalized fit, by method.
+
+``fit_regularized`` (Gnocchi's call) stops when SLSQP changes the loss by less than
+1e-10, at a gradient of about 1e-6; Newton's method gets to rounding.
+"""
 
 
 def _expit(x: np.ndarray) -> np.ndarray:
@@ -272,28 +281,34 @@ class TestFitRegionalMutationRateModels:
         coefs = np.array(model.coefs)
         return np.r_[residual.mean(), z.T @ residual / len(y) + penalty * coefs]
 
-    @pytest.mark.parametrize("penalty", [None, 0.01, 0.3])
-    def test_minimizes_the_penalized_log_loss(self, penalty: Optional[float]) -> None:
+    @pytest.mark.parametrize(
+        "penalty, method",
+        [(None, "fit_regularized"), (None, "newton"), (0.01, None), (0.3, None)],
+    )
+    def test_minimizes_the_penalized_log_loss(
+        self, penalty: Optional[float], method: Optional[str]
+    ) -> None:
         """
         Test that the fit minimizes mean log loss + penalty / 2 * sum(coef ** 2).
 
         The gradient of that objective, with the intercept unpenalized and the
         features standardized with the stored ``mean`` and ``sd`` (ddof=0), is 0 at
-        the fit. With no penalty given, there is none. The models Table records the
-        penalty. scikit-learn's L-BFGS, which fits with a penalty, stops at a gradient
-        of about 1e-9, so the penalized fits are checked to 1e-8.
+        the fit, to the precision of the method (:data:`GRADIENT_TOL`). With no
+        penalty given, there is none. The models Table records the penalty.
+        scikit-learn's L-BFGS, which fits with a penalty, stops at a gradient of about
+        1e-9, so the penalized fits are checked to 1e-8.
         """
         rows = _training_rows()
         ht = _prepared(rows, {"AAA": ["a", "b"]})
         models_ht = (
-            fit_regional_mutation_rate_models(ht)
+            fit_regional_mutation_rate_models(ht, unpenalized_method=method)
             if penalty is None
             else fit_regional_mutation_rate_models(ht, penalty)
         )
         assert hl.eval(models_ht.ridge_penalty) == (penalty or 0.0)
         model = _models(models_ht)["AAA"]
         assert self._gradient(rows, model, penalty or 0.0) == pytest.approx(
-            [0, 0, 0], abs=1e-8 if penalty else 1e-12
+            [0, 0, 0], abs=1e-8 if penalty else GRADIENT_TOL[method]
         )
         _, x = _arrays(rows, ["a", "b"])
         assert model.mean == pytest.approx(list(x.mean(axis=0)))
@@ -301,21 +316,63 @@ class TestFitRegionalMutationRateModels:
         assert model.converged
         assert model.ave == pytest.approx(_expit(model.intercept))
 
-    def test_heavy_tailed_features(self) -> None:
+    def test_default_is_gnocchis_statsmodels_call(self) -> None:
+        """
+        Test that the unpenalized fit by default is the statsmodels call Gnocchi made.
+
+        Gnocchi's models, and Ruchit's refits, call
+        ``sm.Logit(y, sm.add_constant(z)).fit_regularized(method="l1", alpha=0.0)``
+        on the standardized features, rotated by a PCA that keeps every component,
+        which doesn't change an unpenalized fit's predictions.
+        """
+        rows = _training_rows()
+        model = _models(
+            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+        )["AAA"]
+        y, x = _arrays(rows, ["a", "b"])
+        z = scipy.stats.zscore(x)
+        gnocchi = sm.Logit(y, sm.add_constant(z, has_constant="add")).fit_regularized(
+            method="l1", alpha=0.0, disp=False
+        )
+        assert [model.intercept, *model.coefs] == pytest.approx(
+            list(gnocchi.params), rel=1e-9
+        )
+
+    def test_unknown_unpenalized_method_raises(self) -> None:
+        """Test that the fit, the screen, and the tuning reject an unknown method."""
+        ht = _prepared(_training_rows(), {"AAA": ["a", "b"]})
+        for fn in [
+            lambda: fit_regional_mutation_rate_models(ht, unpenalized_method="bfgs"),
+            lambda: screen_regional_mutation_rate_features(
+                ht, unpenalized_method="bfgs"
+            ),
+            lambda: tune_regional_mutation_rate_penalty(
+                ht, [0.0], unpenalized_method="bfgs"
+            ),
+        ]:
+            with pytest.raises(ValueError, match="unpenalized_method must be one of"):
+                fn()
+
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_heavy_tailed_features(self, method: str) -> None:
         """
         Test that the fit reaches the minimum on heavy-tailed rows.
 
         statsmodels' Newton's method has no step halving. From its start at 0 it
         reaches the minimum on these rows; from the label rate's intercept, where the
         Hail fit started, its first step overshot to a singular Hessian and it raised
-        an error.
+        an error. SLSQP, which ``fit_regularized`` uses, searches along each step.
         """
         rows = _heavy_tailed_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), unpenalized_method=method
+            )
         )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
+        assert self._gradient(rows, model) == pytest.approx(
+            [0, 0, 0, 0], abs=GRADIENT_TOL[method]
+        )
 
     def test_heavy_tailed_features_with_a_penalty(self) -> None:
         """
@@ -409,40 +466,55 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    def test_collinear_features(self) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_collinear_features(self, method: str) -> None:
         """
         Test that exactly collinear features still fit, with the same predictions.
 
-        ``c`` is a linear function of ``a``, so the Hessian is singular. statsmodels
-        adds a ridge of 1e-10 to it, and on these rows the fit converges, predicting
-        what the model without ``c`` does. It doesn't on every sample: on 2,000 rows
-        like these, 3 of 8 seeds didn't converge.
+        ``c`` is a linear function of ``a``, so the Hessian is singular. With
+        ``newton``, statsmodels adds a ridge of 1e-10 to it, and on these rows the fit
+        converges; it doesn't on every sample: on 2,000 rows like these, 3 of 8 seeds
+        didn't. Either way the fit predicts what the model without ``c`` does, to the
+        precision of the method.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
-        model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
-        )["AAA"]
-        without_c = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
-        )["AAA"]
+        model, without_c = [
+            _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, {"AAA": features}), unpenalized_method=method
+                )
+            )["AAA"]
+            for features in [["a", "b", "c"], ["a", "b"]]
+        ]
         _, x = _arrays(rows, ["a", "b", "c"])
         assert model.converged
         assert list(_predict(model, x)) == pytest.approx(
-            list(_predict(without_c, x[:, :2]))
+            list(_predict(without_c, x[:, :2])),
+            rel=1e-4 if method == "fit_regularized" else 1e-6,
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="statsmodels' Newton adds only an absolute ridge of 1e-10 to a nearly"
-        " singular Hessian, so its steps keep moving along the near-null direction.",
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "fit_regularized",
+            pytest.param(
+                "newton",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    reason="statsmodels' Newton adds only an absolute ridge of 1e-10 to"
+                    " a nearly singular Hessian, so its steps keep moving along the"
+                    " near-null direction.",
+                ),
+            ),
+        ],
     )
-    def test_near_duplicate_features_converge(self) -> None:
+    def test_near_duplicate_features_converge(self, method: str) -> None:
         """
         Test that a feature duplicated up to tiny noise still converges.
 
         ``b`` is ``a`` plus noise with sd 1e-6, so the Hessian is nearly singular.
         The Hail fit, which counts singular values below 1e-10 of the largest as 0,
-        converges in 5 steps.
+        converges in 5 steps, and so does SLSQP.
         """
         rng = np.random.default_rng(0)
         a, c = rng.normal(size=5000), rng.normal(size=5000)
@@ -460,13 +532,15 @@ class TestFitRegionalMutationRateModels:
             for y_i, a_i, b_i, c_i in zip(y, a, b, c)
         ]
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, ["a", "b", "c"]))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, ["a", "b", "c"]), unpenalized_method=method
+            )
         )["AAA"]
         assert model.converged
 
     def test_separated_labels(self, caplog: pytest.LogCaptureFixture) -> None:
         """
-        Test that a fit whose features separate the labels is flagged and logged.
+        Test that with ``newton`` a fit whose features separate the labels is flagged.
 
         The log loss of these rows has no minimum, so statsmodels' Newton steps keep
         moving ``c``'s coefficient and run out of iterations.
@@ -474,7 +548,8 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]})
+                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}),
+                    unpenalized_method="newton",
                 )
             )["AAA"]
         assert not model.converged
@@ -482,6 +557,20 @@ class TestFitRegionalMutationRateModels:
             "AAA did not converge" in m and "separate the labels" in m
             for m in _warnings(caplog)
         )
+
+    def test_separated_labels_with_fit_regularized(self) -> None:
+        """
+        Test that Gnocchi's ``fit_regularized`` reports a separated fit as converged.
+
+        SLSQP stops normally on these rows, though the log loss has no minimum, so
+        the fit isn't flagged; only ``newton`` flags it.
+        """
+        model = _models(
+            fit_regional_mutation_rate_models(
+                _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]})
+            )
+        )["AAA"]
+        assert model.converged
 
     @pytest.mark.parametrize("case", ["separated", "collinear"])
     def test_penalized_fit_has_a_minimum(self, case: str) -> None:
@@ -504,8 +593,9 @@ class TestFitRegionalMutationRateModels:
         assert model.converged
         assert self._gradient(rows, model, 0.3) == pytest.approx([0, 0, 0, 0], abs=1e-8)
 
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_rounded_probabilities_are_logged(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, method: str
     ) -> None:
         """
         Test that fitted probabilities of 0 or 1 at a real minimum are only logged.
@@ -518,11 +608,13 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), unpenalized_method=method
                 )
             )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
+        assert self._gradient(rows, model) == pytest.approx(
+            [0, 0, 0, 0], abs=GRADIENT_TOL[method]
+        )
         assert any(
             "AAA: 4 training rows have a fitted probability numerically 0 or 1" in m
             for m in _warnings(caplog)
@@ -684,27 +776,37 @@ class TestScreenRegionalMutationRateFeatures:
     """Test the screen_regional_mutation_rate_features function."""
 
     @staticmethod
-    def _screen(ht: hl.Table) -> Dict[tuple, hl.Struct]:
+    def _screen(
+        ht: hl.Table, method: str = "fit_regularized"
+    ) -> Dict[tuple, hl.Struct]:
         """Return the screen of a prepared Table by context and feature."""
         return {
             (r.context, r.feature): r
-            for r in screen_regional_mutation_rate_features(ht).collect()
+            for r in screen_regional_mutation_rate_features(
+                ht, unpenalized_method=method
+            ).collect()
         }
 
     @staticmethod
-    def _check_statsmodels(r: hl.Struct, rows: List[Dict], feature: str) -> None:
+    def _check_statsmodels(
+        r: hl.Struct, rows: List[Dict], feature: str, method: str
+    ) -> None:
         """
         Check a screen row against statsmodels' fit of the label on the feature.
 
         The fit is the univariate unpenalized logistic fit of the label on the
-        feature standardized with ddof=0, the screen Gnocchi ran with statsmodels.
-        Gnocchi used ``fit_regularized`` with no penalty, which gives the same fit
-        up to its tolerance. The p-value is compared on the log scale, since the
-        p-values of the real features are around 1e-40.
+        feature standardized with ddof=0. With ``fit_regularized`` it is the call
+        Gnocchi's screen made, ``sm.Logit(y, sm.add_constant(z)).fit_regularized()``
+        on ``scipy.stats.zscore`` of the feature, so the row matches it to rounding;
+        with ``newton`` it is ``fit(method="newton")``. The p-value is compared on the
+        log scale, since the p-values of the real features are around 1e-40.
         """
         y, x = _arrays(rows, [feature])
-        z = (x - x.mean()) / x.std()
-        fit = sm.Logit(y, sm.add_constant(z)).fit(disp=False)
+        z = sm.add_constant(scipy.stats.zscore(x), has_constant="add")
+        if method == "fit_regularized":
+            fit = sm.Logit(y, z).fit_regularized(disp=False)
+        else:
+            fit = sm.Logit(y, z).fit(method="newton", disp=False)
         assert r.converged
         assert r.coef == pytest.approx(fit.params[1], rel=1e-6)
         assert r.se == pytest.approx(fit.bse[1], rel=1e-6)
@@ -712,19 +814,21 @@ class TestScreenRegionalMutationRateFeatures:
         assert np.log(r.p_value) == pytest.approx(np.log(fit.pvalues[1]), rel=1e-6)
         assert (r.n, r.n_mutated) == (len(y), int(y.sum()))
 
-    def test_matches_statsmodels(self) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_matches_statsmodels(self, method: str) -> None:
         """
         Test each feature's coefficient, standard error, and p-value against statsmodels.
 
         ``c`` is constant, so it has no row.
         """
         rows = _training_rows()
-        screen = self._screen(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+        screen = self._screen(_prepared(rows, {"AAA": ["a", "b", "c"]}), method)
         assert sorted(screen) == [("AAA", "a"), ("AAA", "b")]
         for feature in ["a", "b"]:
-            self._check_statsmodels(screen[("AAA", feature)], rows, feature)
+            self._check_statsmodels(screen[("AAA", feature)], rows, feature, method)
 
-    def test_noise_feature(self) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_noise_feature(self, method: str) -> None:
         """
         Test a feature with no association with the label against statsmodels.
 
@@ -732,8 +836,8 @@ class TestScreenRegionalMutationRateFeatures:
         """
         rng = np.random.default_rng(5)
         rows = [{**r, "a": float(rng.normal())} for r in _training_rows()]
-        r = self._screen(_prepared(rows, {"AAA": ["a"]}))[("AAA", "a")]
-        self._check_statsmodels(r, rows, "a")
+        r = self._screen(_prepared(rows, {"AAA": ["a"]}), method)[("AAA", "a")]
+        self._check_statsmodels(r, rows, "a", method)
         assert r.p_value > 0.05
 
     def test_rows_missing_another_feature_count(self) -> None:
@@ -759,13 +863,15 @@ class TestScreenRegionalMutationRateFeatures:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """
-        Test that a fit that doesn't converge has no se or p-value, and is logged.
+        Test that with ``newton`` a fit that doesn't converge has no p-value, logged.
 
         ``c`` separates the labels in part, so its log loss has no minimum. The
         other features' fits are unaffected.
         """
         with caplog.at_level(logging.WARNING):
-            screen = self._screen(_prepared(_separated_rows(), {"AAA": ["a", "c"]}))
+            screen = self._screen(
+                _prepared(_separated_rows(), {"AAA": ["a", "c"]}), "newton"
+            )
         c = screen[("AAA", "c")]
         assert not c.converged
         assert (c.se, c.p_value) == (None, None)
@@ -775,23 +881,44 @@ class TestScreenRegionalMutationRateFeatures:
             "1 of 2 screen fits" in m and "AAA|c" in m for m in _warnings(caplog)
         )
 
-    def test_max_iter_and_tol(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_separating_feature_with_fit_regularized(self) -> None:
+        """
+        Test that Gnocchi's ``fit_regularized`` gives a separating feature a p-value.
+
+        SLSQP stops normally though ``c``'s log loss has no minimum, so the fit
+        converges with a large standard error, and a p-value far above any selection
+        cutoff, as in Gnocchi's screen.
+        """
+        c = self._screen(_prepared(_separated_rows(), {"AAA": ["a", "c"]}))[
+            ("AAA", "c")
+        ]
+        assert c.converged
+        assert c.p_value > 0.05
+
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_max_iter_and_tol(
+        self, caplog: pytest.LogCaptureFixture, method: str
+    ) -> None:
         """
         Test that ``max_iter`` and ``tol`` reach the fits.
 
-        One Newton step from 0 doesn't converge at the default tolerance, so the fit
-        has no p-value, and is logged. With a tolerance larger than that step, the
-        same step converges, short of the full fit. statsmodels marks a fit that uses
-        all ``max_iter`` steps as not converged, so that fit gets 2.
+        One iteration from 0 doesn't converge at the default tolerance, so the fit
+        has no p-value, and is logged. With a tolerance larger than the first step,
+        the fit converges, short of the full fit. statsmodels marks a fit that uses
+        all ``max_iter`` iterations as not converged, so that fit gets 2.
         """
         ht = _prepared(_training_rows(), {"AAA": ["a"]})
         with caplog.at_level(logging.WARNING):
-            one_step = screen_regional_mutation_rate_features(ht, max_iter=1).collect()
+            one_step = screen_regional_mutation_rate_features(
+                ht, max_iter=1, unpenalized_method=method
+            ).collect()
         assert not one_step[0].converged
         assert (one_step[0].se, one_step[0].p_value) == (None, None)
         assert any("1 of 1 screen fits" in m for m in _warnings(caplog))
-        loose = screen_regional_mutation_rate_features(ht, max_iter=2, tol=10.0)
-        full = screen_regional_mutation_rate_features(ht)
+        loose = screen_regional_mutation_rate_features(
+            ht, max_iter=2, tol=10.0, unpenalized_method=method
+        )
+        full = screen_regional_mutation_rate_features(ht, unpenalized_method=method)
         loose, full = loose.collect()[0], full.collect()[0]
         assert loose.converged
         assert loose.coef != pytest.approx(full.coef, rel=1e-3)

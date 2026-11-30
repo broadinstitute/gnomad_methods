@@ -347,7 +347,12 @@ def _fit_logistic(
 
     - ``"fit_regularized"``, the call Gnocchi made for its screen and models:
       ``Logit.fit_regularized(method="l1", alpha=0)``, an L1 fit with no penalty by
-      SciPy's SLSQP, so the maximum likelihood fit. ``max_iter`` and ``tol`` are
+      SciPy's SLSQP, so the maximum likelihood fit. See Gnocchi's `screen
+      <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L49>`_
+      and Ruchit Panchal's `refit of the models
+      <https://github.com/Ruchit10/gene_deserts/blob/ce4fedb8e09c91857b1334749cdf80b17ddfaa76/regional_corrections/generate_context_models.py#L262>`_;
+      Gnocchi's own model fitting code isn't published, but its saved models are
+      fits of this kind. ``max_iter`` and ``tol`` are
       SLSQP's iteration limit and accuracy, by default statsmodels' 1000 and 1e-10, as
       Gnocchi used. It reports converged whenever SLSQP stops normally, also when the
       features separate the labels and the loss has no minimum.
@@ -605,13 +610,13 @@ def screen_regional_mutation_rate_features(
     A fit that doesn't converge has a missing ``se`` and ``p_value``, so a cutoff on
     the p-value never selects it; these fits are counted in a warning. With
     ``"newton"`` that includes a feature that separates the labels; with
-    ``"fit_regularized"`` such a fit usually converges, with a large standard error. A feature with a single value in a
-    context's rows, or none, and a context with no rows or whose rows all have one
-    label, have no row, and these are counted in a warning too. Feature
-    values must be finite and labels 0 or 1, and no feature may be listed twice for a
-    context, since its rows would be fit twice: anything else raises an error. The
-    features screened are recorded, so a selection from the screen can check it was
-    made from the features it expects.
+    ``"fit_regularized"`` such a fit usually converges, with a large standard error.
+    A feature with a single value in a context's rows, or none, and a context with no
+    rows or whose rows all have one label, have no row, and these are counted in a
+    warning too. Feature values must be finite and labels 0 or 1, and no feature may
+    be listed twice for a context, since its rows would be fit twice: anything else
+    raises an error. The features screened are recorded, so a selection from the
+    screen can check it was made from the features it expects.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.

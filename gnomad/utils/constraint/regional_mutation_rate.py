@@ -20,6 +20,20 @@ the training rows (:func:`tune_regional_mutation_rate_penalty` and
 context's features can first be screened one at a time
 (:func:`screen_regional_mutation_rate_features`), and only those associated with the
 label kept.
+
+The functions are used in this order:
+
+1. :func:`prepare_regional_mutation_rate_training_ht` builds the training Table.
+2. Optionally, :func:`screen_regional_mutation_rate_features` screens each context's
+   features one at a time, and the training Table is prepared again with only the
+   features kept.
+3. Optionally, :func:`tune_regional_mutation_rate_penalty` and
+   :func:`choose_regional_mutation_rate_penalty` choose the ridge penalty.
+4. :func:`fit_regional_mutation_rate_models` fits a model for each context.
+5. :func:`regional_mutation_rate_expr` gets each window's rate in each context.
+6. :func:`regional_mutation_rate_normalization_factors_agg_expr` aggregates each
+   context's normalization factor over a set of sites.
+7. :func:`normalize_regional_mutation_rate_expr` divides the rates by the factors.
 """
 
 import logging
@@ -61,6 +75,16 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
 
+_LSTSQ_RCOND = 1e-10
+"""
+Relative cutoff below which a Hessian's singular values count as 0 in a Newton step.
+
+NumPy's default, about ``k * eps``, sits at the rounding in a Hessian summed over many
+rows, so with collinear features the rank changed from step to step with how the rows
+were summed: steps moved along a direction with no curvature, or a rank that fell
+marked the fit separated.
+"""
+
 _MODEL_EXPR_TYPE = hl.tstruct(
     positions=hl.tarray(hl.tint32),
     mean=hl.tarray(hl.tfloat64),
@@ -68,6 +92,11 @@ _MODEL_EXPR_TYPE = hl.tstruct(
     coefs=hl.tarray(hl.tfloat64),
     intercept=hl.tfloat64,
 )
+"""
+Type of a model in :func:`_models_by_group_expr`, for evaluating it on rows.
+
+``positions`` are the positions of the model's features in a row's ``x``.
+"""
 
 
 def _models_by_group_expr(
@@ -417,9 +446,10 @@ def _newton_sums(
     Sum each group's log loss, gradient, and Hessian terms at its current model.
 
     With ``v = [1, z]`` for a row's standardized features and ``p`` its predicted
-    probability, ``g`` sums ``(label - p) * v``, ``h`` sums ``p * (1 - p) * v * v^T``
-    (flattened), and ``loss`` sums the log loss, in one pass over ``ht``.
-    ``n_saturated`` counts the rows whose ``p`` is numerically 0 or 1.
+    probability, ``g`` sums ``(label - p) * v``, ``h`` sums the upper triangle of the
+    symmetric ``p * (1 - p) * v * v^T`` (flattened row by row), and ``loss`` sums the
+    log loss, in one pass over ``ht``. ``n_saturated`` counts the rows whose ``p`` is
+    numerically 0 or 1.
 
     :param ht: Complete training rows (:func:`_complete_training_rows`) with a
         ``group`` field.
@@ -431,6 +461,7 @@ def _newton_sums(
     z = _standardized_expr(ht.x, model_expr)
     eta = _linear_predictor_expr(z, model_expr)
     p = hl.expit(eta)
+    w = p * (1 - p)
     # The leading 1 is the intercept's term.
     v = hl.array([1.0]).extend(z)
 
@@ -442,9 +473,15 @@ def _newton_sums(
                 ht.group,
                 hl.struct(
                     g=hl.agg.array_sum(v.map(lambda a: a * (ht.label - p))),
+                    # The Hessian is symmetric, so only its upper triangle is summed,
+                    # which nearly halves the products per row.
                     h=hl.agg.array_sum(
                         hl.flatten(
-                            v.map(lambda a: v.map(lambda b: p * (1 - p) * a * b))
+                            hl.range(hl.len(v)).map(
+                                lambda i: hl.range(i, hl.len(v)).map(
+                                    lambda j: w * v[i] * v[j]
+                                )
+                            )
                         )
                     ),
                     loss=hl.agg.sum(_log_loss_expr(ht.label, eta)),
@@ -457,6 +494,20 @@ def _newton_sums(
     )
 
 
+def _hessian_from_sums(h: List[float], k: int) -> np.ndarray:
+    """
+    Get the full symmetric Hessian from the upper triangle :func:`_newton_sums` sums.
+
+    :param h: Upper triangle of the Hessian, flattened row by row.
+    :param k: Number of rows (and columns) of the Hessian.
+    :return: The ``k`` by ``k`` Hessian.
+    """
+    hess = np.zeros((k, k))
+    hess[np.triu_indices(k)] = h
+
+    return hess + np.triu(hess, 1).T
+
+
 def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
     """
     Take one step of Newton's method, with step halving, on a model's objective.
@@ -466,10 +517,12 @@ def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
     the summed loss, the step overshot, so the model goes back and takes half of it.
     Otherwise the next Newton step is taken from the current coefficients. The step
     is solved by least squares, so collinear features, which leave an unpenalized
-    Hessian singular, still give the smallest step that solves it. The model has
-    converged when a step, full or halved, changes no coefficient by more than
-    ``tol``; a halved step that small means no step lowers the objective by more
-    than its rounding.
+    Hessian singular, still give the smallest step that solves it. Singular values
+    below :data:`_LSTSQ_RCOND` of the largest count as 0, so rounding in the summed
+    Hessian doesn't decide its rank. The model has converged when a step, full or
+    halved, changes no coefficient by more than ``tol``; a halved step that small
+    means no step along the Newton direction lowers the objective by more than its
+    rounding.
 
     The Hessian's rank at the first step is kept. If it later falls, a direction has
     lost its curvature: along it the fitted probabilities of some rows are being
@@ -497,11 +550,11 @@ def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
         model["converged"] = bool(np.max(np.abs(model["step"])) < tol)
     else:
         grad = -np.array(sums.g) / model["n"] + penalty * beta
-        hess = np.array(sums.h).reshape(k, k) / model["n"] + np.diag(penalty)
+        hess = _hessian_from_sums(sums.h, k) / model["n"] + np.diag(penalty)
         model["objective"] = objective
         model["n_saturated"] = sums.n_saturated
         model["start"] = beta
-        model["step"], _, rank, _ = np.linalg.lstsq(hess, grad, rcond=None)
+        model["step"], _, rank, _ = np.linalg.lstsq(hess, grad, rcond=_LSTSQ_RCOND)
         model.setdefault("first_rank", rank)
         model["separated"] = model.get("separated", False) or rank < model["first_rank"]
         model["converged"] = bool(np.max(np.abs(model["step"])) < tol)
@@ -624,18 +677,18 @@ def fit_regional_mutation_rate_models(
 
     The fit is by Newton's method, and each step is a pass over ``ht``, so ``ht``
     should be read from disk or checkpointed. A step that raises the objective is
-    halved and tried again. A fit whose last step was halved, because the halved
-    step fell below ``tol`` or ``max_iter`` ran out, keeps its last accepted
-    coefficients. Each step is solved by least squares, so collinear features still
-    fit without a penalty: their coefficients aren't unique, but the model's
-    predictions are. Without a penalty, features that separate the labels, even in
-    part, leave the loss without a minimum: the curvature along the separating
-    direction vanishes as its coefficient grows, and when the Hessian loses rank the
-    fit is marked not converged. Fitted probabilities numerically 0 or 1 in an
-    unpenalized fit are logged, as R's glm.fit warns, without changing
-    ``converged``. Contexts with no model, features left out because they are
-    constant, and fits that don't converge are logged. Feature values must be finite
-    and labels 0 or 1: anything else raises an error.
+    halved and tried again. A fit that runs out of steps (``max_iter``), or whose
+    last step was halved, keeps its last accepted coefficients. Each step is solved
+    by least squares, so collinear features still fit without a penalty: their
+    coefficients aren't unique, but the model's predictions are. Without a penalty,
+    features that separate the labels, even in part, leave the loss without a
+    minimum: the curvature along the separating direction vanishes as its
+    coefficient grows, and when the Hessian loses rank the fit is marked not
+    converged. Fitted probabilities numerically 0 or 1 in an unpenalized fit are
+    logged, as R's glm.fit warns, without changing ``converged``. Contexts with no
+    model, features left out because they are constant, and fits that don't converge
+    are logged. Feature values must be finite and labels 0 or 1: anything else raises
+    an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
@@ -792,7 +845,7 @@ def screen_regional_mutation_rate_features(
     for group, m in models.items():
         se = p_value = None
         if m["converged"]:
-            cov = np.linalg.inv(np.array(sums[group].h).reshape(2, 2))
+            cov = np.linalg.inv(_hessian_from_sums(sums[group].h, 2))
             se = float(np.sqrt(cov[1, 1]))
             p_value = math.erfc(abs(m["coefs"][0]) / se / math.sqrt(2))
         context, feature = groups[group]
@@ -1086,7 +1139,7 @@ def regional_mutation_rate_expr(
     models_ht: hl.Table,
     contexts: List[str],
     missing_feature_rate: Optional[float] = None,
-    skip_non_converged: bool = False,
+    skip_non_converged: bool = True,
 ) -> hl.expr.DictExpression:
     """
     Get a window's regional mutation rate in each context.
@@ -1100,10 +1153,14 @@ def regional_mutation_rate_expr(
     every modeled context in ``contexts`` is missing one of its model's features, so
     filtering to defined rates keeps the windows the models cover. With one feature
     list for every context, that is any window missing a feature every model uses.
+    When no context in ``contexts`` has a model to apply, no window is covered, so
+    every window's rates are missing.
 
-    Models that didn't converge (``converged`` is False) are applied as fit, with a
-    warning naming them, unless ``skip_non_converged`` is set, which gives their
-    contexts a rate of 1.0, as if they had no model.
+    Models that didn't converge (``converged`` is False) are skipped by default, with
+    a warning naming them: their contexts get a rate of 1.0, as if they had no model.
+    A model whose features separate the labels can give rates far from 1 that mean
+    nothing. With ``skip_non_converged`` False they are applied as fit, still with
+    the warning.
 
     .. note::
 
@@ -1125,8 +1182,8 @@ def regional_mutation_rate_expr(
         rate is left out of the normalization factors and stays missing when the
         rates are normalized, so it can be filled afterwards, e.g. with 1.0 for no
         regional effect. A value given here is normalized like the other rates.
-    :param skip_non_converged: Whether to give contexts whose model didn't converge a
-        rate of 1.0 instead of applying the model. Default is False.
+    :param skip_non_converged: Whether to skip the models that didn't converge, so
+        their contexts get a rate of 1.0, instead of applying them. Default is True.
     :return: Dict of each context in ``contexts`` to the window's rate, missing when
         no modeled context has a rate. With ``missing_feature_rate`` None, the
         default, the rates of contexts missing a model feature are missing within the
@@ -1139,7 +1196,7 @@ def regional_mutation_rate_expr(
             "The models of %s didn't converge; %s.",
             ", ".join(non_converged),
             (
-                "their contexts get a rate of 1.0"
+                "they are skipped, as if those contexts had no model"
                 if skip_non_converged
                 else "they are applied as fit"
             ),
@@ -1147,7 +1204,9 @@ def regional_mutation_rate_expr(
         if skip_non_converged:
             models = [m for m in models if m.converged]
     if not models:
-        logger.warning("None of the contexts has a model, so every rate is missing.")
+        logger.warning(
+            "None of the contexts has a model to apply, so every rate is missing."
+        )
         return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
 
     def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:

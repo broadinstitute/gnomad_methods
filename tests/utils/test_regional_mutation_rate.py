@@ -970,32 +970,55 @@ class TestRegionalMutationRateExpr:
         )
         assert _rates(features_ht, _models_ht(), ["AAA", "ACG"], None)[1]["AAA"] is None
 
-    @pytest.mark.parametrize("skip", [False, True])
+    @pytest.mark.parametrize("skip", [False, True, None])
     def test_non_converged_models(
-        self, caplog: pytest.LogCaptureFixture, skip: bool
+        self, caplog: pytest.LogCaptureFixture, skip: Optional[bool]
     ) -> None:
         """
-        Test that a model that didn't converge is applied, or skipped, with a warning.
+        Test that a model that didn't converge is skipped, or applied, with a warning.
 
-        It was applied silently. With ``skip_non_converged`` its context gets 1.0, as
-        a context without a model does.
+        It was applied silently. Skipped, by default, its context gets 1.0, as a
+        context without a model does. None here means the default.
         """
         models_ht = _models_ht()
         models_ht = models_ht.annotate(converged=models_ht.context != "AAA")
         features_ht = _features_ht([(1, 1001, 0.5, 2.0)])
+        kwargs = {} if skip is None else {"skip_non_converged": skip}
         with caplog.at_level(logging.WARNING):
             ht = features_ht.annotate(
                 adj_r=regional_mutation_rate_expr(
-                    features_ht.row, models_ht, ["AAA", "ACG"], skip_non_converged=skip
+                    features_ht.row, models_ht, ["AAA", "ACG"], **kwargs
                 )
             )
             rates = ht.collect()[0].adj_r
         assert rates == pytest.approx(
-            {"AAA": 1.0 if skip else _expit(0.0) / 0.6, "ACG": _expit(-1.0) / 0.5}
+            {
+                "AAA": _expit(0.0) / 0.6 if skip is False else 1.0,
+                "ACG": _expit(-1.0) / 0.5,
+            }
         )
         assert any(
             m.startswith("The models of AAA didn't converge") for m in _warnings(caplog)
         )
+
+    def test_every_model_skipped(self, caplog: pytest.LogCaptureFixture) -> None:
+        """
+        Test that with every model skipped, every window's rates are missing.
+
+        No window is covered by a model. The warning said the skipped contexts get
+        1.0 and then that every rate is missing; it now says they are skipped.
+        """
+        models_ht = _models_ht().annotate(converged=False)
+        features_ht = _features_ht([(1, 1001, 0.5, 2.0), (1001, 2001, 1.0, None)])
+        with caplog.at_level(logging.WARNING):
+            rates = _rates(features_ht, models_ht, ["AAA", "ACG", "CCC"])
+        assert rates == {1: None, 1001: None}
+        messages = _warnings(caplog)
+        assert any(
+            m.startswith("The models of AAA, ACG didn't converge; they are skipped")
+            for m in messages
+        )
+        assert "None of the contexts has a model to apply" in messages[-1]
 
     def test_matches_the_fitted_model(self) -> None:
         """

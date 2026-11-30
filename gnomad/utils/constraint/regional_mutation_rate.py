@@ -677,7 +677,7 @@ def regional_mutation_rate_expr(
     models_ht: hl.Table,
     contexts: List[str],
     missing_feature_rate: Optional[float] = None,
-    skip_non_converged: bool = False,
+    skip_non_converged: bool = True,
 ) -> hl.expr.DictExpression:
     """
     Get a window's regional mutation rate in each context.
@@ -691,10 +691,14 @@ def regional_mutation_rate_expr(
     every modeled context in ``contexts`` is missing one of its model's features, so
     filtering to defined rates keeps the windows the models cover. With one feature
     list for every context, that is any window missing a feature every model uses.
+    When no context in ``contexts`` has a model to apply, no window is covered, so
+    every window's rates are missing.
 
-    Models that didn't converge (``converged`` is False) are applied as fit, with a
-    warning naming them, unless ``skip_non_converged`` is set, which gives their
-    contexts a rate of 1.0, as if they had no model.
+    Models that didn't converge (``converged`` is False) are skipped by default, with
+    a warning naming them: their contexts get a rate of 1.0, as if they had no model.
+    A model whose features separate the labels can give rates far from 1 that mean
+    nothing. With ``skip_non_converged`` False they are applied as fit, still with
+    the warning.
 
     .. note::
 
@@ -716,8 +720,8 @@ def regional_mutation_rate_expr(
         rate is left out of the normalization factors and stays missing when the
         rates are normalized, so it can be filled afterwards, e.g. with 1.0 for no
         regional effect. A value given here is normalized like the other rates.
-    :param skip_non_converged: Whether to give contexts whose model didn't converge a
-        rate of 1.0 instead of applying the model. Default is False.
+    :param skip_non_converged: Whether to skip the models that didn't converge, so
+        their contexts get a rate of 1.0, instead of applying them. Default is True.
     :return: Dict of each context in ``contexts`` to the window's rate, missing when
         no modeled context has a rate. With ``missing_feature_rate`` None, the
         default, the rates of contexts missing a model feature are missing within the
@@ -730,7 +734,7 @@ def regional_mutation_rate_expr(
             "The models of %s didn't converge; %s.",
             ", ".join(non_converged),
             (
-                "their contexts get a rate of 1.0"
+                "they are skipped, as if those contexts had no model"
                 if skip_non_converged
                 else "they are applied as fit"
             ),
@@ -738,7 +742,9 @@ def regional_mutation_rate_expr(
         if skip_non_converged:
             models = [m for m in models if m.converged]
     if not models:
-        logger.warning("None of the contexts has a model, so every rate is missing.")
+        logger.warning(
+            "None of the contexts has a model to apply, so every rate is missing."
+        )
         return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
 
     def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:

@@ -15,7 +15,7 @@ from gnomad.utils.constraint import (
     regional_mutation_rate_expr,
     regional_mutation_rate_normalization_factors_agg_expr,
 )
-from gnomad.utils.constraint.regional_mutation_rate import _newton_update
+from gnomad.utils.constraint.regional_mutation_rate import _newton_update, logger
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -155,11 +155,11 @@ def _log_loss(y: np.ndarray, p: np.ndarray) -> float:
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list:
-    """Return the warning messages the constraint utilities logged."""
+    """Return the warning messages the regional mutation rate module logged."""
     return [
         r.getMessage()
         for r in caplog.records
-        if r.name == "constraint_utils" and r.levelno == logging.WARNING
+        if r.name == logger.name and r.levelno == logging.WARNING
     ]
 
 
@@ -250,7 +250,7 @@ class TestFitRegionalMutationRateModels:
         model = _models(
             fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
         )["AAA"]
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0], abs=1e-8)
+        assert self._gradient(rows, model) == pytest.approx([0, 0, 0], abs=1e-12)
         _, x = _arrays(rows, ["a", "b"])
         assert model.mean == pytest.approx(list(x.mean(axis=0)))
         assert model.sd == pytest.approx(list(x.std(axis=0)))
@@ -269,7 +269,7 @@ class TestFitRegionalMutationRateModels:
             fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
         )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-8)
+        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf")])
     def test_non_finite_features_raise(self, value: float) -> None:
@@ -386,7 +386,7 @@ class TestFitRegionalMutationRateModels:
                 )
             )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-8)
+        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
         assert any(
             "AAA: 4 training rows have a fitted probability numerically 0 or 1" in m
             for m in _warnings(caplog)
@@ -517,23 +517,23 @@ class TestFitRegionalMutationRateModels:
         """
         Test that contexts fit together each get the model of their own rows.
 
-        The contexts have different numbers and orders of features. A feature
-        constant in one context is left out of that context's model only, a context
-        with no rows gets no model, and rows of a context without features are
-        ignored.
+        The contexts have different numbers and orders of features, so their rows'
+        ``x`` differ in length, as for CpG contexts. A feature constant in one
+        context is left out of that context's model only, a context with no rows
+        gets no model, and rows of a context without features are ignored.
         """
         aaa = _training_rows(seed=1)
         acg = [
             {**r, "c": r["a"] * r["b"]} for r in _training_rows(seed=2, context="ACG")
         ]
         ggg = _training_rows(seed=3, context="GGG")
-        features = {"AAA": ["a", "b", "c"], "ACG": ["c", "b", "a"], "CCC": ["a"]}
+        features = {"AAA": ["a", "b", "c"], "ACG": ["c", "b"], "CCC": ["a"]}
         models = _models(
             fit_regional_mutation_rate_models(_prepared(aaa + acg + ggg, features))
         )
         assert sorted(models) == ["AAA", "ACG"]
         assert models["AAA"].features == ["a", "b"]
-        assert models["ACG"].features == ["c", "b", "a"]
+        assert models["ACG"].features == ["c", "b"]
         for context, rows in [("AAA", aaa), ("ACG", acg)]:
             alone = _models(
                 fit_regional_mutation_rate_models(
@@ -604,6 +604,42 @@ class TestNewtonUpdate:
         assert [model["intercept"], *model["coefs"]] == pytest.approx([0.0, 1.15])
         assert list(model["start"]) == [0.0, 1.2]
         assert model["objective"] == 0.5
+
+    def test_first_step_is_accepted(self) -> None:
+        """
+        Test that the first step, from an infinite objective, is accepted.
+
+        A new model's objective is infinite, so its rounding allowance is too, and
+        the comparison with the first finite objective has to accept it.
+        """
+        model = {"intercept": 0.0, "coefs": [0.0], "n": 1000, "objective": np.inf}
+        _newton_update(model, self._sums(model, 0.7), 1e-8)
+        assert not model["halving"]
+        assert model["objective"] == pytest.approx(0.7)
+        assert list(model["start"]) == [0.0, 0.0]
+        # Gradient -g / n and Hessian h / n.
+        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
+        assert [model["intercept"], *model["coefs"]] == pytest.approx(
+            [0.001 / 0.3, -0.002 / 0.4]
+        )
+
+    def test_halved_step_then_accepted(self) -> None:
+        """
+        Test that a halved step that lowers the objective is accepted.
+
+        The next Newton step is then taken from the halved point.
+        """
+        model = self._model()
+        _newton_update(model, self._sums(model, 0.6), 1e-8)
+        assert model["halving"]
+        _newton_update(model, self._sums(model, 0.45), 1e-8)
+        assert not model["halving"]
+        assert model["objective"] == pytest.approx(0.45)
+        assert list(model["start"]) == pytest.approx([0.0, 1.1])
+        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
+        assert [model["intercept"], *model["coefs"]] == pytest.approx(
+            [0.001 / 0.3, 1.1 - 0.002 / 0.4]
+        )
 
     def test_rise_within_rounding_is_kept(self) -> None:
         """
@@ -776,21 +812,53 @@ class TestRegionalMutationRateExpr:
         assert rates[1] == pytest.approx({"ACG": _expit(-1.0) / 0.5})
         assert rates[1001] is None
 
-    def test_missing_feature_rate(self) -> None:
+    @pytest.mark.parametrize("fill", [0.0, 2.0, None])
+    def test_missing_feature_rate(self, fill: Optional[float]) -> None:
         """
         Test that a context missing a model feature gets ``missing_feature_rate``.
 
         With None, its rate is left missing, while a context without a model still
-        gets 1.0.
+        gets 1.0. A fill of 0.0 catches a truthiness check on the argument, which
+        would leave the rate missing.
         """
         features_ht = _features_ht([(1, 1001, 1.0, None)])
-        assert _rates(features_ht, _models_ht(), ["ACG", "AAA", "CCC"], 2.0)[1] == (
-            pytest.approx({"AAA": _expit(0.5) / 0.6, "ACG": 2.0, "CCC": 1.0})
-        )
-        rates = _rates(features_ht, _models_ht(), ["ACG", "AAA", "CCC"], None)[1]
-        assert rates["ACG"] is None
+        rates = _rates(features_ht, _models_ht(), ["ACG", "AAA", "CCC"], fill)[1]
+        assert rates["ACG"] == fill
         assert rates["AAA"] == pytest.approx(_expit(0.5) / 0.6)
         assert rates["CCC"] == 1.0
+
+    def test_model_values_are_used_in_place(self) -> None:
+        """
+        Test a model whose mean, sd, coefficient, intercept, and ave all differ.
+
+        Swapping any two of them in applying the model changes the rate, which the
+        other models' values, 0 and 1 for several, would not show.
+        """
+        models_ht = hl.Table.parallelize(
+            [
+                {
+                    "context": "AAA",
+                    "features": ["a"],
+                    "mean": [2.0],
+                    "sd": [3.0],
+                    "coefs": [0.7],
+                    "intercept": -0.4,
+                    "ave": 0.25,
+                    "n_mutated": 10,
+                    "n_background": 10,
+                    "converged": True,
+                }
+            ],
+            MODELS_HT_SCHEMA,
+            key="context",
+        )
+        rates = _rates(
+            _features_ht([(1, 1001, 4.0, None), (1001, 2001, -1.0, None)]),
+            models_ht,
+            ["AAA"],
+        )
+        assert rates[1]["AAA"] == pytest.approx(_expit(-0.4 + 0.7 * 2 / 3) / 0.25)
+        assert rates[1001]["AAA"] == pytest.approx(_expit(-0.4 - 0.7) / 0.25)
 
     def test_missing_feature_rate_defaults_to_none(self) -> None:
         """
@@ -926,10 +994,11 @@ def _rate_ht() -> hl.Table:
 
 def _sites_ht() -> hl.Table:
     """
-    Return weighted sites, with one outside the windows and some without a weight.
+    Return weighted sites, one outside the windows and some not positively weighted.
 
-    The CCC sites are in the first window, but one has weight 0 and the other no
-    weight, so CCC has no positively weighted site to normalize on.
+    An AAA site in the first window has a negative weight, which counted would
+    change AAA's factor. The CCC sites are in the first window, but one has weight 0
+    and the other no weight, so CCC has no positively weighted site to normalize on.
     """
     ht = hl.Table.parallelize(
         [
@@ -939,6 +1008,7 @@ def _sites_ht() -> hl.Table:
             {"pos": 500, "context": "AAA", "weight": 10.0},
             {"pos": 30, "context": "AAA", "weight": None},
             {"pos": 40, "context": "AAA", "weight": 0.0},
+            {"pos": 70, "context": "AAA", "weight": -1.0},
             {"pos": 50, "context": "CCC", "weight": 0.0},
             {"pos": 60, "context": "CCC", "weight": None},
         ],
@@ -965,7 +1035,7 @@ class TestRegionalMutationRateNormalizationFactorsAggExpr:
         """
         Test that a factor is the weighted mean rate of the sites in a window.
 
-        Sites outside every window, with a missing weight, or with weight 0 are
+        Sites outside every window, or with a missing, 0, or negative weight, are
         left out. A context with no positively weighted site in a window (CCC) gets
         no factor rather than 0 / 0.
         """

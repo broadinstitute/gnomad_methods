@@ -2,13 +2,14 @@
 Functions to model a regional mutation rate from de novo mutations.
 
 A regional mutation rate scales a site's expected variant count by how much more or
-less often sites like it mutate in its region than on average. As in Gnocchi (Chen
-et al., Nature 2024), one logistic model per trinucleotide context separates sites
-with a de novo mutation (DNM) from a sample of non-mutated sites, using regional
-genomic features of the window around each site. A window's rate is the model's
-prediction for the window divided by its prediction for the average window, and it
-is then normalized so that its expected-weighted mean over a set of sites is 1 in
-each context.
+less often sites like it mutate in its region than on average. As in Gnocchi
+(`Chen et al., Nature 2024 <https://doi.org/10.1038/s41586-023-06045-0>`_; code at
+https://github.com/atgu/gnomad_nc_constraint), one logistic model per trinucleotide
+context separates sites with a de novo mutation (DNM) from a sample of non-mutated
+sites, using regional genomic features of the window around each site. A window's
+rate is the model's prediction for the window divided by its prediction for the
+average window, and it is then normalized so that its expected-weighted mean over a
+set of sites is 1 in each context.
 
 The training rows are collected to the driver in one pass, and each context's model
 is fit there: without a penalty by statsmodels, by default with the call Gnocchi made
@@ -590,14 +591,16 @@ def screen_regional_mutation_rate_features(
     """
     Test each feature of each context on its own for an association with the label.
 
-    This is the univariate screen of Gnocchi's feature selection. For each context and
-    each of its features, an unpenalized logistic model of the label on that feature
-    alone, standardized (ddof=0), is fit with statsmodels on the context's rows where
-    the label and that feature are defined, so a row missing another feature still
-    counts: by default with ``Logit.fit_regularized(method="l1", alpha=0)``, the call
-    Gnocchi's screen made (see :func:`_fit_logistic`). statsmodels' Wald test of the
-    feature's coefficient gives its standard error and two-sided p-value. The rows are
-    collected to the driver in one pass.
+    This is the univariate screen of Gnocchi's feature selection (`its code
+    <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L31-L68>`_).
+    For each context and each of its features, an unpenalized logistic model of the
+    label on that feature alone, standardized (ddof=0), is fit with statsmodels on the
+    context's rows where the label and that feature are defined, so a row missing
+    another feature still counts: by default with
+    ``Logit.fit_regularized(method="l1", alpha=0)``, the call Gnocchi's screen made
+    (see :func:`_fit_logistic`). statsmodels' Wald test of the feature's coefficient
+    gives its standard error and two-sided p-value. The rows are collected to the
+    driver in one pass.
 
     A fit that doesn't converge has a missing ``se`` and ``p_value``, so a cutoff on
     the p-value never selects it; these fits are counted in a warning. With

@@ -2,13 +2,14 @@
 Functions to model a regional mutation rate from de novo mutations.
 
 A regional mutation rate scales a site's expected variant count by how much more or
-less often sites like it mutate in its region than on average. As in Gnocchi (Chen
-et al., Nature 2024), one logistic model per trinucleotide context separates sites
-with a de novo mutation (DNM) from a sample of non-mutated sites, using regional
-genomic features of the window around each site. A window's rate is the model's
-prediction for the window divided by its prediction for the average window, and it
-is then normalized so that its expected-weighted mean over a set of sites is 1 in
-each context.
+less often sites like it mutate in its region than on average. As in Gnocchi
+(`Chen et al., Nature 2024 <https://doi.org/10.1038/s41586-023-06045-0>`_; code at
+https://github.com/atgu/gnomad_nc_constraint), one logistic model per trinucleotide
+context separates sites with a de novo mutation (DNM) from a sample of non-mutated
+sites, using regional genomic features of the window around each site. A window's
+rate is the model's prediction for the window divided by its prediction for the
+average window, and it is then normalized so that its expected-weighted mean over a
+set of sites is 1 in each context.
 
 The models are fit by Newton's method in Hail: each step aggregates every context's
 gradient, Hessian, and loss over the training Table, and only the small per-context

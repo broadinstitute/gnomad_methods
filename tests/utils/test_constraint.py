@@ -1681,6 +1681,7 @@ class TestCoverageCorrectionExpr:
         [
             (80, True, None, 1.3),
             (80, True, 1.0, 1.0),
+            (80, True, 1.2, 1.2),
             (80, True, 2.0, 1.3),
             (10, True, 1.0, 0.6),
             (0, True, 1.0, 0.0),

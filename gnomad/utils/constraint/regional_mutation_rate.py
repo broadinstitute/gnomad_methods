@@ -10,12 +10,12 @@ prediction for the window divided by its prediction for the average window, and 
 is then normalized so that its expected-weighted mean over a set of sites is 1 in
 each context.
 
-The models are fit by Newton's method in Hail: each step aggregates every context's
-gradient, Hessian, and loss over the training Table, and only the small per-context
-linear systems are solved on the driver. The objective is the mean log loss, plus an
-optional ridge penalty on the coefficients, and a step that raises it is halved. The
-penalty can be chosen by the held-out log loss of models fit on all but one fold of
-the training rows (:func:`tune_regional_mutation_rate_penalty` and
+The training rows are collected to the driver in one pass, and each context's model
+is fit there: without a penalty by statsmodels' Newton's method, and with a ridge
+penalty by scikit-learn's L-BFGS. The objective is the mean log loss, plus an
+optional ridge penalty on the coefficients. The penalty can be chosen by the
+held-out log loss of models fit on all but one fold of the training rows
+(:func:`tune_regional_mutation_rate_penalty` and
 :func:`choose_regional_mutation_rate_penalty`). Alternatively, as in Gnocchi, each
 context's features can first be screened one at a time
 (:func:`screen_regional_mutation_rate_features`), and only those associated with the
@@ -37,12 +37,14 @@ The functions are used in this order:
 """
 
 import logging
-import math
 import sys
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
+import statsmodels.api as sm
+from sklearn.linear_model import LogisticRegression
 
 logging.basicConfig(
     format="%(asctime)s (%(name)s %(lineno)s): %(message)s",
@@ -74,103 +76,6 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 """
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
-
-_LSTSQ_RCOND = 1e-10
-"""
-Relative cutoff below which a Hessian's singular values count as 0 in a Newton step.
-
-NumPy's default, about ``k * eps``, sits at the rounding in a Hessian summed over many
-rows, so with collinear features the rank changed from step to step with how the rows
-were summed: steps moved along a direction with no curvature, or a rank that fell
-marked the fit separated.
-"""
-
-_MODEL_EXPR_TYPE = hl.tstruct(
-    positions=hl.tarray(hl.tint32),
-    mean=hl.tarray(hl.tfloat64),
-    sd=hl.tarray(hl.tfloat64),
-    coefs=hl.tarray(hl.tfloat64),
-    intercept=hl.tfloat64,
-)
-"""
-Type of a model in :func:`_models_by_group_expr`, for evaluating it on rows.
-
-``positions`` are the positions of the model's features in a row's ``x``.
-"""
-
-
-def _models_by_group_expr(
-    models: Dict[str, Dict[str, Any]],
-) -> hl.expr.DictExpression:
-    """
-    Get a dict expression of group to model, for evaluating models on rows.
-
-    :param models: Dictionary of group to model, each with ``positions`` (the
-        positions of its features in a row's feature array), ``mean``, ``sd``,
-        ``coefs``, and ``intercept``.
-    :return: Dict expression of group to model struct.
-    """
-    return hl.literal(
-        {
-            g: hl.Struct(**{f: m[f] for f in _MODEL_EXPR_TYPE})
-            for g, m in models.items()
-        },
-        hl.tdict(hl.tstr, _MODEL_EXPR_TYPE),
-    )
-
-
-def _standardized_expr(
-    x_expr: hl.expr.ArrayNumericExpression, model_expr: hl.expr.StructExpression
-) -> hl.expr.ArrayNumericExpression:
-    """
-    Get the standardized values ``(x - mean) / sd`` of a model's features.
-
-    :param x_expr: Feature values, indexed by the model's ``positions``.
-    :param model_expr: Model struct (see :func:`_models_by_group_expr`).
-    :return: Standardized value of each of the model's features, in its order.
-    """
-    return hl.range(hl.len(model_expr.positions)).map(
-        lambda i: (x_expr[model_expr.positions[i]] - model_expr.mean[i])
-        / model_expr.sd[i]
-    )
-
-
-def _linear_predictor_expr(
-    z_expr: hl.expr.ArrayNumericExpression, model_expr: hl.expr.StructExpression
-) -> hl.expr.Float64Expression:
-    """
-    Get the linear predictor ``intercept + sum(coefs * z)`` of a model.
-
-    It is missing if any of the standardized values is missing.
-
-    :param z_expr: Standardized feature values (:func:`_standardized_expr`).
-    :param model_expr: Model struct (see :func:`_models_by_group_expr`).
-    :return: Linear predictor expression.
-    """
-    return model_expr.intercept + hl.sum(
-        hl.zip(model_expr.coefs, z_expr).map(lambda t: t[0] * t[1]),
-        filter_missing=False,
-    )
-
-
-def _log_loss_expr(
-    label_expr: hl.expr.Float64Expression, eta_expr: hl.expr.Float64Expression
-) -> hl.expr.Float64Expression:
-    """
-    Get a row's log loss ``log(1 + exp(eta)) - label * eta``.
-
-    It is written as ``log(1 + exp(-|eta|)) + max(eta, 0) - label * eta`` to avoid
-    overflow.
-
-    :param label_expr: 0/1 label.
-    :param eta_expr: Linear predictor (:func:`_linear_predictor_expr`).
-    :return: Log loss expression.
-    """
-    return (
-        hl.log(1 + hl.exp(-hl.abs(eta_expr)))
-        + hl.max(eta_expr, 0)
-        - label_expr * eta_expr
-    )
 
 
 def prepare_regional_mutation_rate_training_ht(
@@ -334,315 +239,156 @@ def _complete_training_rows(
     return ht, _check_training_rows(ht)
 
 
-def _init_logistic_models(
-    ht: hl.Table,
-    group_features: Dict[str, List[str]],
-    ridge_penalties: Dict[str, float],
-    log: bool,
-) -> Dict[str, Dict[str, Any]]:
+def _expit(eta: np.ndarray) -> np.ndarray:
     """
-    Set up a model for each group with rows of both labels and a varying feature.
+    Get the logistic function of ``eta`` without overflow.
 
-    One pass over ``ht`` gets each group's counts and its features' means, minimums,
-    and maximums. Features with a single value carry no information and can't be
-    standardized, so they are left out. A second pass gets the standard deviations
-    (:func:`_feature_sds`). Each model starts at the intercept of the group's label
-    rate, with every coefficient 0.
-
-    :param ht: Complete training rows (:func:`_complete_training_rows`) with a
-        ``group`` field.
-    :param group_features: Features of each group, in the order of its rows' ``x``.
-    :param ridge_penalties: Per-row ridge penalty of each group.
-    :param log: Whether to log groups without a model and features left out.
-    :return: Dictionary of group to model, for the groups that have one.
+    :param eta: Linear predictors.
+    :return: Probabilities.
     """
-    stats = ht.aggregate(
-        hl.agg.group_by(
-            ht.group,
-            hl.struct(
-                n=hl.agg.count(),
-                n_mutated=hl.agg.sum(ht.label),
-                x=hl.agg.array_agg(
-                    lambda v: hl.struct(
-                        mean=hl.agg.mean(v), min=hl.agg.min(v), max=hl.agg.max(v)
-                    ),
-                    ht.x,
-                ),
-            ),
-        )
-    )
-    models = {}
-    for group, features in group_features.items():
-        s = stats.get(group)
-        # Compare the min and max rather than test sd > 0: a constant feature's
-        # computed mean can differ from its value by rounding, leaving a tiny sd.
-        keep = [i for i, v in enumerate(s.x) if v.min < v.max] if s else []
-        # The label is float64, so its sum is too.
-        n_mutated = int(round(s.n_mutated)) if s else 0
-        if not keep or not 0 < n_mutated < s.n:
-            if log:
-                logger.info(
-                    "No model for %s: no rows of one label, or no feature varies.",
-                    group,
-                )
-            continue
-        if log and len(keep) < len(features):
-            constant = [f for i, f in enumerate(features) if i not in keep]
-            logger.info("%s: features left out (constant): %s", group, constant)
-        models[group] = {
-            "features": [features[i] for i in keep],
-            "positions": keep,
-            "mean": [s.x[i].mean for i in keep],
-            "sd": [1.0] * len(keep),
-            "n": s.n,
-            "n_mutated": n_mutated,
-            "intercept": float(np.log(n_mutated / (s.n - n_mutated))),
-            "coefs": [0.0] * len(keep),
-            "converged": False,
-            "penalty": ridge_penalties[group],
-            # The objective at the last accepted coefficients (none yet).
-            "objective": np.inf,
-        }
-    if models:
-        for group, sds in _feature_sds(ht, models).items():
-            models[group]["sd"] = sds
-
-    return models
+    return np.exp(-np.logaddexp(0, -eta))
 
 
-def _feature_sds(
-    ht: hl.Table, models: Dict[str, Dict[str, Any]]
-) -> Dict[str, List[float]]:
-    """
-    Get the standard deviation (ddof=0) of each model's features, around their means.
-
-    ``hl.agg.stats`` gets the sd from the sum of squares in the same pass as the
-    mean, which loses precision when a feature varies little next to its mean: a
-    nearly constant feature can get an sd of NaN. Summing the squared deviations from
-    the means, in a second pass, doesn't.
-
-    :param ht: Complete training rows (:func:`_complete_training_rows`) with a
-        ``group`` field.
-    :param models: Models by group, with every ``sd`` still 1.
-    :return: Dictionary of group to the sds of its model's features.
-    """
-    model_expr = _models_by_group_expr(models).get(ht.group)
-    # With every sd 1, the standardized values are the deviations from the means.
-    deviations = _standardized_expr(ht.x, model_expr)
-    sum_sq = ht.aggregate(
-        hl.agg.filter(
-            hl.is_defined(model_expr),
-            hl.agg.group_by(ht.group, hl.agg.array_sum(deviations.map(lambda d: d**2))),
-        )
-    )
-
-    return {g: [float(np.sqrt(s / models[g]["n"])) for s in sum_sq[g]] for g in models}
-
-
-def _newton_sums(
-    ht: hl.Table, models: Dict[str, Dict[str, Any]]
+def _collect_context_rows(
+    ht: hl.Table, with_fold: bool = False
 ) -> Dict[str, hl.Struct]:
     """
-    Sum each group's log loss, gradient, and Hessian terms at its current model.
+    Collect each context's training rows to the driver as numpy arrays.
 
-    With ``v = [1, z]`` for a row's standardized features and ``p`` its predicted
-    probability, ``g`` sums ``(label - p) * v``, ``h`` sums the upper triangle of the
-    symmetric ``p * (1 - p) * v * v^T`` (flattened row by row), and ``loss`` sums the
-    log loss, in one pass over ``ht``. ``n_saturated`` counts the rows whose ``p`` is
-    numerically 0 or 1.
+    The rows are gathered in one pass, grouped by context. gnomad-constraint's
+    training Table has about 440,000 rows of 53 features, about 190 MB as float64.
 
-    :param ht: Complete training rows (:func:`_complete_training_rows`) with a
-        ``group`` field.
-    :param models: Models to evaluate, by group.
-    :return: Dictionary of group to a struct with ``g``, ``h``, ``loss``, and
-        ``n_saturated``.
+    :param ht: Training rows with ``label``, ``context``, and ``x``, and ``fold`` if
+        ``with_fold`` is True.
+    :param with_fold: Whether to collect each row's fold too. Default is False.
+    :return: Dictionary of context to a struct with ``label`` (float array), ``x``
+        (float matrix, NaN for a missing value), and, with ``with_fold``, ``fold``
+        (object array, None for a missing fold).
     """
-    model_expr = _models_by_group_expr(models).get(ht.group)
-    z = _standardized_expr(ht.x, model_expr)
-    eta = _linear_predictor_expr(z, model_expr)
-    p = hl.expit(eta)
-    w = p * (1 - p)
-    # The leading 1 is the intercept's term.
-    v = hl.array([1.0]).extend(z)
-
-    # Skip the rows of groups without a model, or whose model has converged.
-    return ht.aggregate(
-        hl.agg.filter(
-            hl.is_defined(model_expr),
-            hl.agg.group_by(
-                ht.group,
-                hl.struct(
-                    g=hl.agg.array_sum(v.map(lambda a: a * (ht.label - p))),
-                    # The Hessian is symmetric, so only its upper triangle is summed,
-                    # which nearly halves the products per row.
-                    h=hl.agg.array_sum(
-                        hl.flatten(
-                            hl.range(hl.len(v)).map(
-                                lambda i: hl.range(i, hl.len(v)).map(
-                                    lambda j: w * v[i] * v[j]
-                                )
-                            )
-                        )
-                    ),
-                    loss=hl.agg.sum(_log_loss_expr(ht.label, eta)),
-                    n_saturated=hl.agg.count_where(
-                        (p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY)
-                    ),
-                ),
-            ),
+    fields = [ht.label, ht.x] + ([ht.fold] if with_fold else [])
+    rows = ht.aggregate(hl.agg.group_by(ht.context, hl.agg.collect(hl.tuple(fields))))
+    contexts = {}
+    for context, context_rows in rows.items():
+        if context is None:
+            continue
+        columns = list(zip(*context_rows))
+        n = len(context_rows)
+        contexts[context] = hl.Struct(
+            label=np.array(columns[0], dtype=float),
+            # None becomes NaN.
+            x=np.array(columns[1], dtype=float).reshape(n, -1),
+            **({"fold": np.array(columns[2], dtype=object)} if with_fold else {}),
         )
-    )
+
+    return contexts
 
 
-def _hessian_from_sums(h: List[float], k: int) -> np.ndarray:
+def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
     """
-    Get the full symmetric Hessian from the upper triangle :func:`_newton_sums` sums.
+    Get the positions of the features that vary, if the rows can be modeled.
 
-    :param h: Upper triangle of the Hessian, flattened row by row.
-    :param k: Number of rows (and columns) of the Hessian.
-    :return: The ``k`` by ``k`` Hessian.
+    :param y: 0/1 labels.
+    :param x: Feature matrix, one row per label.
+    :return: Positions of the features with more than one value, or None when the
+        rows have one label or no feature varies.
     """
-    hess = np.zeros((k, k))
-    hess[np.triu_indices(k)] = h
+    n_mutated = int(round(y.sum()))
+    keep = [i for i in range(x.shape[1]) if len(y) and x[:, i].min() < x[:, i].max()]
 
-    return hess + np.triu(hess, 1).T
+    return keep if keep and 0 < n_mutated < len(y) else None
 
 
-def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
+def _fit_logistic(
+    y: np.ndarray, x: np.ndarray, penalty: float, max_iter: int, tol: float
+) -> Optional[Dict[str, Any]]:
     """
-    Take one step of Newton's method, with step halving, on a model's objective.
+    Fit a logistic model of the labels on the standardized features, on the driver.
 
-    The objective is mean log loss + ``penalty`` / 2 * sum(coef ** 2), with the
-    intercept unpenalized. If the last step raised it by more than the rounding in
-    the summed loss, the step overshot, so the model goes back and takes half of it.
-    Otherwise the next Newton step is taken from the current coefficients. The step
-    is solved by least squares, so collinear features, which leave an unpenalized
-    Hessian singular, still give the smallest step that solves it. Singular values
-    below :data:`_LSTSQ_RCOND` of the largest count as 0, so rounding in the summed
-    Hessian doesn't decide its rank. The model has converged when a step, full or
-    halved, changes no coefficient by more than ``tol``; a halved step that small
-    means no step along the Newton direction lowers the objective by more than its
-    rounding.
+    Features with a single value carry no information and can't be standardized, so
+    they are left out; the others are standardized with their mean and standard
+    deviation (ddof=0). Without a penalty the fit is statsmodels' Newton's method,
+    from its default start at 0: it has no step halving, and from the label rate's
+    intercept its first step can overshoot to a singular Hessian, which raises
+    numpy's LinAlgError. It has converged when a step changes no coefficient by more
+    than ``tol`` within ``max_iter`` steps, which a fit whose features separate the
+    labels doesn't do, since its loss has no minimum.
+    With a penalty the fit is scikit-learn's L-BFGS on mean log loss + ``penalty`` / 2
+    * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is
+    ``1 / (n * penalty)``), and ``tol`` is its gradient tolerance.
 
-    The Hessian's rank at the first step is kept. If it later falls, a direction has
-    lost its curvature: along it the fitted probabilities of some rows are being
-    pushed toward 0 or 1, as when the features separate the labels. The least-squares
-    step then stops moving in that direction, so the model is marked ``separated``.
-    A penalty adds curvature along every coefficient, so it keeps the rank.
-
-    :param model: Model to update in place.
-    :param sums: The model's loss, gradient, and Hessian sums (:func:`_newton_sums`).
+    :param y: 0/1 labels.
+    :param x: Feature matrix, one row per label.
+    :param penalty: Per-row ridge penalty, 0 for none.
+    :param max_iter: Maximum number of iterations.
     :param tol: Convergence tolerance.
-    :return: None.
+    :return: The model, with the positions of the features kept (``keep``), their
+        ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
+        ``converged``, the number of rows with a fitted probability numerically 0 or
+        1 (``n_saturated``), and statsmodels' results without a penalty
+        (``result``, else None); or None when the rows have one label or no feature
+        varies.
     """
-    k = len(model["coefs"]) + 1
-    beta = np.array([model["intercept"], *model["coefs"]])
-    # Penalize every coefficient but the intercept.
-    penalty = model["penalty"] * np.r_[0.0, np.ones(k - 1)]
-    objective = sums.loss / model["n"] + np.sum(penalty * beta**2) / 2
-    # Near the minimum, rounding in the mean loss can be larger than a step's real
-    # change, so a smaller rise isn't an overshoot. Summing n rows rounds by up to
-    # about n * eps of the sum, and each row's loss by about eps on its own.
-    rounding = sys.float_info.epsilon * (model["n"] * model["objective"] + 1)
-    model["halving"] = objective > model["objective"] + rounding
-    if model["halving"]:
-        model["step"] = model["step"] / 2
-        model["converged"] = bool(np.max(np.abs(model["step"])) < tol)
-    else:
-        grad = -np.array(sums.g) / model["n"] + penalty * beta
-        hess = _hessian_from_sums(sums.h, k) / model["n"] + np.diag(penalty)
-        model["objective"] = objective
-        model["n_saturated"] = sums.n_saturated
-        model["start"] = beta
-        model["step"], _, rank, _ = np.linalg.lstsq(hess, grad, rcond=_LSTSQ_RCOND)
-        model.setdefault("first_rank", rank)
-        model["separated"] = model.get("separated", False) or rank < model["first_rank"]
-        model["converged"] = bool(np.max(np.abs(model["step"])) < tol)
-    beta = model["start"] - model["step"]
-    model["intercept"] = float(beta[0])
-    model["coefs"] = beta[1:].tolist()
+    keep = _varying_features(y, x)
+    if keep is None:
+        return None
+    n = len(y)
+    n_mutated = int(round(y.sum()))
+    x = x[:, keep]
+    mean = x.mean(axis=0)
+    sd = np.sqrt(((x - mean) ** 2).mean(axis=0))
+    z = (x - mean) / sd
+    with warnings.catch_warnings():
+        # Non-convergence is reported by the caller.
+        warnings.simplefilter("ignore")
+        if penalty == 0:
+            fit = sm.Logit(y, np.c_[np.ones(n), z]).fit(
+                method="newton",
+                maxiter=max_iter,
+                tol=tol,
+                disp=False,
+                warn_convergence=False,
+            )
+            beta = np.asarray(fit.params)
+            converged = bool(fit.mle_retvals["converged"])
+            result = fit
+        else:
+            fit = LogisticRegression(
+                C=1.0 / (n * penalty), tol=tol, max_iter=max_iter
+            ).fit(z, y)
+            beta = np.r_[fit.intercept_, fit.coef_[0]]
+            converged = bool(fit.n_iter_[0] < max_iter)
+            result = None
+    p = _expit(beta[0] + z @ beta[1:])
+
+    return {
+        "keep": keep,
+        "mean": mean.tolist(),
+        "sd": sd.tolist(),
+        "intercept": float(beta[0]),
+        "coefs": beta[1:].tolist(),
+        "n": n,
+        "n_mutated": n_mutated,
+        "converged": converged,
+        "n_saturated": int(
+            np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
+        ),
+        "result": result,
+    }
 
 
-def _fit_logistic_models(
-    ht: hl.Table,
-    group_features: Dict[str, List[str]],
-    ridge_penalties: Dict[str, float],
-    max_iter: int,
-    tol: float,
-    log: bool = True,
-) -> Dict[str, Dict[str, Any]]:
+def _log_loss(model: Dict[str, Any], y: np.ndarray, x: np.ndarray) -> float:
     """
-    Fit a logistic model, with a ridge penalty, for each group of a prepared Table.
+    Sum the log loss of rows under a model from :func:`_fit_logistic`.
 
-    A group is a context, or, when tuning, a context in one penalty and fold. All
-    groups are fit together by Newton's method (:func:`_newton_update`), with one
-    pass over ``ht`` per step. A model that converged with a halved step, or ran out
-    of steps, keeps its last accepted coefficients, the last point evaluated.
-
-    A model marked ``separated`` (its Hessian lost rank) is not converged: its
-    features separate the labels, at least in part, so the log loss has no minimum
-    and the coefficient along that direction is wherever the steps stopped. For an
-    unpenalized model, fitted probabilities numerically 0 or 1 are only logged, as
-    R's glm.fit warns: they can come from separation, but also from a heavy-tailed
-    feature at a real minimum. A penalty gives the objective a minimum, so penalized
-    models aren't checked for them.
-
-    :param ht: Complete training rows (:func:`_complete_training_rows`) with a
-        ``group`` field.
-    :param group_features: Features of each group, in the order of its rows' ``x``.
-    :param ridge_penalties: Per-row ridge penalty of each group, 0 for none.
-    :param max_iter: Maximum number of passes over ``ht`` for Newton steps,
-        including halved ones.
-    :param tol: A fit has converged when a step, full or halved, changes no
-        coefficient by more than this.
-    :param log: Whether to log groups without a model, features left out, and fits
-        that don't converge. Default is True.
-    :return: Dictionary of group to model, for the groups that have one.
+    :param model: Model, with the positions of its features in ``x``.
+    :param y: 0/1 labels.
+    :param x: Feature matrix, one row per label.
+    :return: Summed log loss.
     """
-    models = _init_logistic_models(ht, group_features, ridge_penalties, log)
-    if not models:
-        return models
+    z = (x[:, model["keep"]] - model["mean"]) / model["sd"]
+    eta = model["intercept"] + z @ np.array(model["coefs"])
 
-    for _ in range(max_iter):
-        # Converged models keep their coefficients and leave the aggregation.
-        todo = {g: m for g, m in models.items() if not m["converged"]}
-        if not todo:
-            break
-        sums = _newton_sums(ht, todo)
-        for group, model in todo.items():
-            _newton_update(model, sums[group], tol)
-
-    for model in models.values():
-        # A halved step, or a step taken just before max_iter ran out, leads to a
-        # point never evaluated, so the model goes back to its last accepted
-        # coefficients, the best it knows.
-        if "start" in model and (model["halving"] or not model["converged"]):
-            model["intercept"] = float(model["start"][0])
-            model["coefs"] = model["start"][1:].tolist()
-        if model.get("separated"):
-            model["converged"] = False
-
-    if log:
-        for group, model in models.items():
-            if model.get("separated"):
-                logger.warning(
-                    "The model fit for %s did not converge: its log loss lost its"
-                    " curvature in one direction, so its features separate the"
-                    " labels, at least in part.",
-                    group,
-                )
-            elif not model["converged"]:
-                logger.warning("The model fit for %s did not converge.", group)
-            if model.get("n_saturated") and not model["penalty"]:
-                logger.warning(
-                    "%s: %d training rows have a fitted probability numerically 0 or"
-                    " 1, so its features may separate the labels.",
-                    group,
-                    model["n_saturated"],
-                )
-        logger.info("%d of %d contexts modeled.", len(models), len(group_features))
-
-    return models
+    return float(np.sum(np.logaddexp(0, eta) - y * eta))
 
 
 def _check_penalties(penalties: List[float]) -> None:
@@ -675,29 +421,27 @@ def fit_regional_mutation_rate_models(
     ``ridge_penalty`` / 2 * sum(coef ** 2), with the intercept unpenalized. A site's
     linear predictor is ``intercept + sum(coefs * (x - mean) / sd)``.
 
-    The fit is by Newton's method, and each step is a pass over ``ht``, so ``ht``
-    should be read from disk or checkpointed. A step that raises the objective is
-    halved and tried again. A fit that runs out of steps (``max_iter``), or whose
-    last step was halved, keeps its last accepted coefficients. Each step is solved
-    by least squares, so collinear features still fit without a penalty: their
-    coefficients aren't unique, but the model's predictions are. Without a penalty,
-    features that separate the labels, even in part, leave the loss without a
-    minimum: the curvature along the separating direction vanishes as its
-    coefficient grows, and when the Hessian loses rank the fit is marked not
-    converged. Fitted probabilities numerically 0 or 1 in an unpenalized fit are
-    logged, as R's glm.fit warns, without changing ``converged``. Contexts with no
-    model, features left out because they are constant, and fits that don't converge
-    are logged. Feature values must be finite and labels 0 or 1: anything else raises
-    an error.
+    The rows are collected to the driver in one pass and each context is fit there
+    (:func:`_fit_logistic`): without a penalty by statsmodels' Newton's method, with
+    one by scikit-learn's L-BFGS. Without a penalty, features that separate the
+    labels, even in part, leave the loss without a minimum, so the fit doesn't
+    converge. Collinear or nearly collinear features may not converge either without
+    a penalty: statsmodels adds only an absolute ridge of 1e-10 to the Hessian, so
+    its steps can keep moving along the direction with almost no curvature, though
+    the predictions are right. Fitted
+    probabilities numerically 0 or 1 in an unpenalized fit are logged, as R's glm.fit
+    warns, without changing ``converged``. Contexts with no model, features left out
+    because they are constant, and fits that don't converge are logged. Feature
+    values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
     :param ridge_penalty: Per-row ridge penalty, finite and at least 0. Default is
         0.0, no penalty.
-    :param max_iter: Maximum number of Newton steps, including halved ones. Default
-        is 50.
-    :param tol: The fit has converged when a step, full or halved, changes no
-        coefficient by more than this. Default is 1e-8.
+    :param max_iter: Maximum number of iterations of each fit. Default is 50.
+    :param tol: Convergence tolerance of each fit: the largest change in a
+        coefficient without a penalty, and scikit-learn's gradient tolerance with
+        one. Default is 1e-8.
     :return: Table keyed by ``context`` with one row per modeled context: the kept
         ``features``, their training ``mean`` and ``sd``, ``coefs``, ``intercept``,
         ``ave`` (the predicted probability with every feature at its mean),
@@ -706,13 +450,39 @@ def fit_regional_mutation_rate_models(
     """
     _check_penalties([ridge_penalty])
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
-    models = _fit_logistic_models(
-        ht.annotate(group=ht.context),
-        context_features,
-        dict.fromkeys(context_features, ridge_penalty),
-        max_iter,
-        tol,
-    )
+    rows = _collect_context_rows(ht)
+    models = {}
+    for context, features in context_features.items():
+        r = rows.get(context)
+        model = _fit_logistic(r.label, r.x, ridge_penalty, max_iter, tol) if r else None
+        if model is None:
+            logger.info(
+                "No model for %s: no rows of one label, or no feature varies.", context
+            )
+            continue
+        if len(model["keep"]) < len(features):
+            constant = [f for i, f in enumerate(features) if i not in model["keep"]]
+            logger.info("%s: features left out (constant): %s", context, constant)
+        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
+        if not model["converged"]:
+            logger.warning(
+                "The model fit for %s did not converge%s.",
+                context,
+                (
+                    ""
+                    if ridge_penalty
+                    else ": its features may separate the labels, at least in part,"
+                    " or be collinear"
+                ),
+            )
+        if model["n_saturated"] and not ridge_penalty:
+            logger.warning(
+                "%s: %d training rows have a fitted probability numerically 0 or 1,"
+                " so its features may separate the labels.",
+                context,
+                model["n_saturated"],
+            )
+    logger.info("%d of %d contexts modeled.", len(models), len(context_features))
 
     return hl.Table.parallelize(
         [
@@ -724,7 +494,7 @@ def fit_regional_mutation_rate_models(
                 "coefs": m["coefs"],
                 "intercept": m["intercept"],
                 # At the feature means every standardized value is 0.
-                "ave": float(1.0 / (1.0 + np.exp(-m["intercept"]))),
+                "ave": float(_expit(np.array(m["intercept"]))),
                 "n_mutated": m["n_mutated"],
                 "n_background": m["n"] - m["n_mutated"],
                 "converged": m["converged"],
@@ -745,12 +515,10 @@ def screen_regional_mutation_rate_features(
 
     This is the univariate screen of Gnocchi's feature selection. For each context and
     each of its features, an unpenalized logistic model of the label on that feature
-    alone, standardized (ddof=0), is fit on the context's rows where the label and that
-    feature are defined, so a row missing another feature still counts. The Wald test
-    of the feature's coefficient gives its standard error, from the inverse of the
-    Hessian of the summed log loss at the fit, and its two-sided p-value. All the fits
-    are made together, with one pass over the rows per Newton step, so ``ht`` should
-    be read from disk or checkpointed.
+    alone, standardized (ddof=0), is fit with statsmodels on the context's rows where
+    the label and that feature are defined, so a row missing another feature still
+    counts. The Wald test of the feature's coefficient gives its standard error and
+    two-sided p-value. The rows are collected to the driver in one pass.
 
     A fit that doesn't converge, for instance because the feature separates the
     labels, has a missing ``se`` and ``p_value``, so a cutoff on the p-value never
@@ -764,9 +532,9 @@ def screen_regional_mutation_rate_features(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of Newton steps per fit, including halved ones.
-        Default is 50.
-    :param tol: Convergence tolerance of each fit. Default is 1e-8.
+    :param max_iter: Maximum number of Newton steps per fit. Default is 50.
+    :param tol: Convergence tolerance of each fit, the largest change in a
+        coefficient. Default is 1e-8.
     :return: Table keyed by ``context`` and ``feature`` (str) with the feature's
         coefficient per standard deviation (``coef``), its standard error (``se``) and
         two-sided Wald p-value (``p_value``), all float64, the number of rows fit
@@ -792,74 +560,60 @@ def screen_regional_mutation_rate_features(
             f" twice: {repeated}."
         )
 
-    # One row per row and feature, keeping the rows where that feature is defined.
-    features_expr = hl.literal(features, hl.tdict(hl.tstr, hl.tarray(hl.tstr)))
-    names = features_expr.get(ht.context)
-    ht = ht.annotate(
-        _names=names,
-        _i=hl.or_missing(
-            hl.is_defined(names) & hl.is_defined(ht.x), hl.range(hl.len(ht.x))
-        ),
-    )
-    ht = ht.explode("_i")
-    ht = ht.filter(hl.is_defined(ht.x[ht._i]))
-    ht = ht.select(
-        "label",
-        group=ht.context + "|" + ht._names[ht._i],
-        x=hl.array([ht.x[ht._i]]),
-    )
-
-    groups = {f"{c}|{f}": (c, f) for c, fs in features.items() for f in fs}
-    models = _fit_logistic_models(
-        ht,
-        {g: [f] for g, (_, f) in groups.items()},
-        dict.fromkeys(groups, 0.0),
-        max_iter,
-        tol,
-        log=False,
-    )
-    no_fit = sorted(set(groups) - set(models))
+    rows = _collect_context_rows(ht)
+    results, no_fit, not_converged = [], [], []
+    for context, context_features in features.items():
+        r = rows.get(context)
+        for i, feature in enumerate(context_features):
+            pair = f"{context}|{feature}"
+            # NaN is a missing value here: the defined values are all finite.
+            defined = ~np.isnan(r.x[:, i]) if r else None
+            model = (
+                _fit_logistic(
+                    r.label[defined], r.x[defined][:, [i]], 0.0, max_iter, tol
+                )
+                if r
+                else None
+            )
+            if model is None:
+                no_fit.append(pair)
+                continue
+            se = p_value = None
+            if model["converged"]:
+                # statsmodels' Wald test of the coefficient.
+                se = float(model["result"].bse[1])
+                p_value = float(model["result"].pvalues[1])
+            else:
+                not_converged.append(pair)
+            results.append(
+                {
+                    "context": context,
+                    "feature": feature,
+                    "coef": model["coefs"][0],
+                    "se": se,
+                    "p_value": p_value,
+                    "n": model["n"],
+                    "n_mutated": model["n_mutated"],
+                    "converged": model["converged"],
+                }
+            )
+    n_pairs = sum(len(fs) for fs in features.values())
     if no_fit:
         logger.warning(
             "%d of %d (context, feature) pairs have no screen fit, so no row: the"
             " feature has a single value or none in the context's rows, or those rows"
             " all have one label: %s.",
             len(no_fit),
-            len(groups),
-            ", ".join(no_fit),
+            n_pairs,
+            ", ".join(sorted(no_fit)),
         )
-    not_converged = sorted(g for g, m in models.items() if not m["converged"])
     if not_converged:
         logger.warning(
             "%d of %d screen fits (one per context and feature) did not converge, so"
             " they have no p-value: %s.",
             len(not_converged),
-            len(models),
-            ", ".join(not_converged),
-        )
-
-    # The Hessian of the summed log loss at the fit, inverted, is the covariance of
-    # the intercept and coefficient.
-    sums = _newton_sums(ht, models) if models else {}
-    results = []
-    for group, m in models.items():
-        se = p_value = None
-        if m["converged"]:
-            cov = np.linalg.inv(_hessian_from_sums(sums[group].h, 2))
-            se = float(np.sqrt(cov[1, 1]))
-            p_value = math.erfc(abs(m["coefs"][0]) / se / math.sqrt(2))
-        context, feature = groups[group]
-        results.append(
-            {
-                "context": context,
-                "feature": feature,
-                "coef": m["coefs"][0],
-                "se": se,
-                "p_value": p_value,
-                "n": m["n"],
-                "n_mutated": m["n_mutated"],
-                "converged": m["converged"],
-            }
+            len(results),
+            ", ".join(sorted(not_converged)),
         )
 
     return hl.Table.parallelize(
@@ -875,63 +629,8 @@ def screen_regional_mutation_rate_features(
             converged=hl.tbool,
         ),
         key=["context", "feature"],
-    ).annotate_globals(features=features_expr)
-
-
-def _rows_by_fit(ht: hl.Table, fits: List[hl.Struct], held_out: bool) -> hl.Table:
-    """
-    Copy each training row into every fit it is a training, or held-out, row of.
-
-    Fit ``i`` trains on the rows outside ``fits[i].fold`` (including rows with a
-    missing fold) and is scored on the rows in it.
-
-    :param ht: Complete training rows (:func:`_complete_training_rows`) with a
-        ``fold``.
-    :param fits: Penalty and fold of each fit.
-    :param held_out: Whether to copy each row into the fits it is held out of,
-        rather than those it trains.
-    :return: ``ht`` with one row per row and fit, and a ``group`` field naming the
-        fit and the row's context, ``"{i}|{context}"``.
-    """
-    fit_folds = hl.literal([fit.fold for fit in fits], hl.tarray(hl.tstr))
-    # A row with a missing fold trains every fit and is never held out.
-    fit_ids = hl.range(len(fits)).filter(
-        lambda i: (
-            (fit_folds[i] == ht.fold)
-            if held_out
-            else hl.or_else(fit_folds[i] != ht.fold, True)
-        )
-    )
-    ht = ht.annotate(fit=fit_ids).explode("fit")
-
-    return ht.annotate(group=hl.str(ht.fit) + "|" + ht.context)
-
-
-def _held_out_log_loss(
-    ht: hl.Table, models: Dict[str, Dict[str, Any]]
-) -> Dict[str, hl.Struct]:
-    """
-    Sum each group's log loss under its model, in one pass over ``ht``.
-
-    :param ht: Held-out rows with a ``group`` field (:func:`_rows_by_fit`).
-    :param models: Models by group; groups without one are skipped.
-    :return: Dictionary of group to a struct with the number of rows (``n_test``)
-        and their summed log loss (``log_loss``).
-    """
-    model_expr = _models_by_group_expr(models).get(ht.group)
-    eta = _linear_predictor_expr(_standardized_expr(ht.x, model_expr), model_expr)
-
-    return ht.aggregate(
-        hl.agg.filter(
-            hl.is_defined(model_expr),
-            hl.agg.group_by(
-                ht.group,
-                hl.struct(
-                    n_test=hl.agg.count(),
-                    log_loss=hl.agg.sum(_log_loss_expr(ht.label, eta)),
-                ),
-            ),
-        )
+    ).annotate_globals(
+        features=hl.literal(features, hl.tdict(hl.tstr, hl.tarray(hl.tstr)))
     )
 
 
@@ -945,10 +644,9 @@ def tune_regional_mutation_rate_penalty(
     Get the held-out log loss of regional mutation rate models for each ridge penalty.
 
     For each penalty, context, and fold, the context's model is fit on the rows
-    outside the fold (:func:`fit_regional_mutation_rate_models`) and scored on the
-    rows in it. Rows with a missing fold are only used for fitting. All the fits are
-    made together, with one pass over every fit's rows per Newton step, so ``ht``
-    should be read from disk or checkpointed. Fits that don't converge are counted,
+    outside the fold, as :func:`fit_regional_mutation_rate_models` fits it, and scored
+    on the rows in it. Rows with a missing fold are only used for fitting. The rows
+    are collected to the driver in one pass. Fits that don't converge are counted,
     with their penalties, in a warning and still scored, and contexts and folds with
     no model are logged. Feature values must be finite: a NaN or infinite value
     raises an error.
@@ -957,9 +655,9 @@ def tune_regional_mutation_rate_penalty(
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
     :param penalties: Per-row ridge penalties to try, each finite and at least 0.
         Repeats are tried once.
-    :param max_iter: Maximum number of Newton steps per fit, including halved ones.
-        Default is 50.
-    :param tol: Convergence tolerance of each fit. Default is 1e-8.
+    :param max_iter: Maximum number of iterations of each fit. Default is 50.
+    :param tol: Convergence tolerance of each fit (see
+        :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
     :return: Table keyed by ``penalty`` (float64), ``context`` (str), and ``fold``
         (str), with the number of held-out rows with no missing label or feature
         (``n_test``, int64), their summed log loss (``log_loss``, float64), and
@@ -973,62 +671,57 @@ def tune_regional_mutation_rate_penalty(
     ht, context_features = _complete_training_rows(
         ht, ["label", "context", "fold", "x"]
     )
-    folds = sorted(ht.aggregate(hl.agg.collect_as_set(ht.fold)) - {None})
-    # One fit per penalty and fold, on the rows outside the fold. They are all fit,
-    # and scored, together: each row is copied into every fit it belongs to.
-    fits = [
-        hl.Struct(penalty=p, fold=f)
-        for p in sorted({float(p) for p in penalties})
-        for f in folds
-    ]
-    # Each context in each fit is its own model, so its own group.
-    groups = {
-        f"{i}|{c}": hl.Struct(**fit, context=c, features=features)
-        for i, fit in enumerate(fits)
-        for c, features in context_features.items()
-    }
-    models = _fit_logistic_models(
-        _rows_by_fit(ht, fits, held_out=False),
-        {g: group.features for g, group in groups.items()},
-        {g: group.penalty for g, group in groups.items()},
-        max_iter,
-        tol,
-        log=False,
-    )
-    # Whether a context has a model in a fold depends only on its training rows, so
-    # it is the same at every penalty.
-    no_model = sorted(
-        {(group.context, group.fold) for group in groups.values()}
-        - {(groups[g].context, groups[g].fold) for g in models}
-    )
+    rows = _collect_context_rows(ht, with_fold=True)
+    folds = sorted({f for r in rows.values() for f in r.fold if f is not None})
+    penalties = sorted({float(p) for p in penalties})
+
+    results, no_model, not_converged, n_models = [], [], [], 0
+    for context in context_features:
+        r = rows.get(context)
+        for fold in folds:
+            # A row with a missing fold trains every fit and is never held out.
+            train = (r.fold != fold) if r else None
+            test = (r.fold == fold) if r else None
+            # Whether a context has a model in a fold depends only on its training
+            # rows, so it is the same at every penalty.
+            if r is None or _varying_features(r.label[train], r.x[train]) is None:
+                no_model.append((context, fold))
+                continue
+            for penalty in penalties:
+                model = _fit_logistic(
+                    r.label[train], r.x[train], penalty, max_iter, tol
+                )
+                n_models += 1
+                if not model["converged"]:
+                    not_converged.append(penalty)
+                if test.any():
+                    results.append(
+                        {
+                            "penalty": penalty,
+                            "context": context,
+                            "fold": fold,
+                            "n_test": int(test.sum()),
+                            "log_loss": _log_loss(model, r.label[test], r.x[test]),
+                            "converged": model["converged"],
+                        }
+                    )
     if no_model:
         logger.warning(
             "These contexts and folds have no tuning model, since their training rows"
             " have one label or no feature varies, and are left out: %s.",
-            ", ".join(f"{c} ({f})" for c, f in no_model),
+            ", ".join(f"{c} ({f})" for c, f in sorted(no_model)),
         )
-    not_converged = [g for g, m in models.items() if not m["converged"]]
     if not_converged:
         logger.warning(
             "%d of %d tuning models (one per penalty, fold, and context) did not"
             " converge, at penalties %s; they are still scored.",
             len(not_converged),
-            len(models),
-            sorted({groups[g].penalty for g in not_converged}),
+            n_models,
+            sorted(set(not_converged)),
         )
-    scores = _held_out_log_loss(_rows_by_fit(ht, fits, held_out=True), models)
 
     return hl.Table.parallelize(
-        [
-            {
-                "penalty": groups[g].penalty,
-                "context": groups[g].context,
-                "fold": groups[g].fold,
-                **score,
-                "converged": models[g]["converged"],
-            }
-            for g, score in scores.items()
-        ],
+        results,
         hl.tstruct(
             penalty=hl.tfloat64,
             context=hl.tstr,
@@ -1114,9 +807,8 @@ def _model_rate_expr(
 
     The rate is ``expit(intercept + sum(coefs * (x - mean) / sd)) / ave``, and is
     missing if any of the model's features is missing, NaN, or infinite. The model's
-    values go into
-    the expression as constants, so it compiles to plain arithmetic. Applying the
-    models through literals and :func:`_linear_predictor_expr` instead was several
+    values go into the expression as constants, so it compiles to plain arithmetic.
+    Applying the models through literals and array functions instead was several
     times slower and, with 32 models, made a class too large for the JVM.
 
     :param features_expr: Struct with the model's feature fields.

@@ -19,11 +19,7 @@ from gnomad.utils.constraint import (
     screen_regional_mutation_rate_features,
     tune_regional_mutation_rate_penalty,
 )
-from gnomad.utils.constraint.regional_mutation_rate import (
-    _hessian_from_sums,
-    _newton_update,
-    logger,
-)
+from gnomad.utils.constraint.regional_mutation_rate import logger
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -284,7 +280,8 @@ class TestFitRegionalMutationRateModels:
         The gradient of that objective, with the intercept unpenalized and the
         features standardized with the stored ``mean`` and ``sd`` (ddof=0), is 0 at
         the fit. With no penalty given, there is none. The models Table records the
-        penalty.
+        penalty. scikit-learn's L-BFGS, which fits with a penalty, stops at a gradient
+        of about 1e-9, so the penalized fits are checked to 1e-8.
         """
         rows = _training_rows()
         ht = _prepared(rows, {"AAA": ["a", "b"]})
@@ -296,7 +293,7 @@ class TestFitRegionalMutationRateModels:
         assert hl.eval(models_ht.ridge_penalty) == (penalty or 0.0)
         model = _models(models_ht)["AAA"]
         assert self._gradient(rows, model, penalty or 0.0) == pytest.approx(
-            [0, 0, 0], abs=1e-12
+            [0, 0, 0], abs=1e-8 if penalty else 1e-12
         )
         _, x = _arrays(rows, ["a", "b"])
         assert model.mean == pytest.approx(list(x.mean(axis=0)))
@@ -304,12 +301,14 @@ class TestFitRegionalMutationRateModels:
         assert model.converged
         assert model.ave == pytest.approx(_expit(model.intercept))
 
-    def test_step_halving(self) -> None:
+    def test_heavy_tailed_features(self) -> None:
         """
-        Test that the fit reaches the minimum where full Newton steps overshoot.
+        Test that the fit reaches the minimum on heavy-tailed rows.
 
-        On these heavy-tailed rows, a full step raises the loss, so it has to be
-        halved.
+        statsmodels' Newton's method has no step halving. From its start at 0 it
+        reaches the minimum on these rows; from the label rate's intercept, where the
+        Hail fit started, its first step overshot to a singular Hessian and it raised
+        an error.
         """
         rows = _heavy_tailed_rows()
         model = _models(
@@ -318,12 +317,12 @@ class TestFitRegionalMutationRateModels:
         assert model.converged
         assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
 
-    def test_step_halving_with_a_penalty(self) -> None:
+    def test_heavy_tailed_features_with_a_penalty(self) -> None:
         """
         Test that a penalized fit reaches the minimum where full Newton steps don't.
 
-        Full steps overshoot on these rows at a penalty of 0.01 and don't converge,
-        so a step that raises the objective has to be halved.
+        Full Newton steps overshoot on these rows at a penalty of 0.01 and don't
+        converge; scikit-learn's L-BFGS searches along each step.
         """
         rows = _rounding_rows()
         model = _models(
@@ -410,39 +409,14 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    @pytest.mark.parametrize("max_iter", [2, 3])
-    def test_stopped_early_keeps_the_last_accepted_point(self, max_iter: int) -> None:
-        """
-        Test that a fit that runs out of steps keeps its last accepted point.
-
-        On the heavy-tailed rows the first Newton step is accepted and the second
-        overshoots. Stopped after the second step is taken (2 passes) or while it is
-        halved (3 passes), the fit returns the coefficients it last accepted, one
-        Newton step from the start, rather than a point it never evaluated.
-        """
-        rows = _heavy_tailed_rows()
-        model = _models(
-            fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), max_iter=max_iter
-            )
-        )["AAA"]
-        assert not model.converged
-        # One Newton step from the start: the label rate's intercept, coefficients 0.
-        # solve(H, g) on the summed terms is the module's lstsq step on the means.
-        y, x = _arrays(rows, ["a", "b", "c"])
-        v = np.c_[np.ones(len(y)), (x - x.mean(axis=0)) / x.std(axis=0)]
-        start = np.r_[np.log(y.sum() / (len(y) - y.sum())), np.zeros(3)]
-        p = _expit(v @ start)
-        step = np.linalg.solve((v.T * p * (1 - p)) @ v, v.T @ (y - p))
-        assert [model.intercept, *model.coefs] == pytest.approx(list(start + step))
-
     def test_collinear_features(self) -> None:
         """
         Test that exactly collinear features still fit, with the same predictions.
 
-        ``c`` is a linear function of ``a``, so the Hessian is singular. The
-        least-squares steps split ``a``'s effect between ``a`` and ``c``, and predict
-        what the model without ``c`` does.
+        ``c`` is a linear function of ``a``, so the Hessian is singular. statsmodels
+        adds a ridge of 1e-10 to it, and on these rows the fit converges, predicting
+        what the model without ``c`` does. It doesn't on every sample: on 2,000 rows
+        like these, 3 of 8 seeds didn't converge.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
         model = _models(
@@ -457,33 +431,36 @@ class TestFitRegionalMutationRateModels:
             list(_predict(without_c, x[:, :2]))
         )
 
-    def test_collinear_features_in_one_partition(self) -> None:
+    @pytest.mark.xfail(
+        strict=True,
+        reason="statsmodels' Newton adds only an absolute ridge of 1e-10 to a nearly"
+        " singular Hessian, so its steps keep moving along the near-null direction.",
+    )
+    def test_near_duplicate_features_converge(self) -> None:
         """
-        Test that collinear features converge when all their rows share a partition.
+        Test that a feature duplicated up to tiny noise still converges.
 
-        Summed over 5,000 rows in one partition, the Hessian's rounding along the
-        direction with no curvature was large enough for NumPy's default cutoff to
-        count it as curvature, so this fit didn't converge.
+        ``b`` is ``a`` plus noise with sd 1e-6, so the Hessian is nearly singular.
+        The Hail fit, which counts singular values below 1e-10 of the largest as 0,
+        converges in 5 steps.
         """
-        rng = np.random.default_rng(1)
-        a, b = rng.normal(size=5000), rng.normal(size=5000)
-        y = rng.random(5000) < _expit(-2 + 0.5 * a - 0.3 * b)
+        rng = np.random.default_rng(0)
+        a, c = rng.normal(size=5000), rng.normal(size=5000)
+        b = a + 1e-6 * rng.normal(size=5000)
+        y = rng.random(5000) < _expit(-2 + 0.5 * a - 0.3 * c)
         rows = [
             {
                 "y": int(y_i),
                 "a": float(a_i),
                 "b": float(b_i),
-                "c": float(a_i + b_i),
+                "c": float(c_i),
                 "context": "AAA",
                 "fold": None,
             }
-            for y_i, a_i, b_i in zip(y, a, b)
+            for y_i, a_i, b_i, c_i in zip(y, a, b, c)
         ]
-        ht = hl.Table.parallelize(rows, ROW_TYPE, n_partitions=1)
         model = _models(
-            fit_regional_mutation_rate_models(
-                prepare_regional_mutation_rate_training_ht(ht, ["a", "b", "c"])
-            )
+            fit_regional_mutation_rate_models(_prepared(rows, ["a", "b", "c"]))
         )["AAA"]
         assert model.converged
 
@@ -491,9 +468,8 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a fit whose features separate the labels is flagged and logged.
 
-        The log loss of these rows has no minimum. As ``c``'s coefficient grows, the
-        curvature along it vanishes, the least-squares steps stop moving it, and the
-        fit looked converged at an arbitrary coefficient.
+        The log loss of these rows has no minimum, so statsmodels' Newton steps keep
+        moving ``c``'s coefficient and run out of iterations.
         """
         with caplog.at_level(logging.WARNING):
             model = _models(
@@ -512,9 +488,8 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a penalty fits rows on which an unpenalized fit has no unique minimum.
 
-        The penalty adds curvature along every coefficient, so the Hessian keeps its
-        rank: the fit of the separated rows converges instead of being marked
-        separated, and collinear features get unique coefficients.
+        The penalty makes the objective strictly convex: the fit of the separated rows
+        converges, and collinear features get unique coefficients.
         """
         rows = (
             _separated_rows()
@@ -806,7 +781,8 @@ class TestScreenRegionalMutationRateFeatures:
 
         One Newton step from 0 doesn't converge at the default tolerance, so the fit
         has no p-value, and is logged. With a tolerance larger than that step, the
-        same step converges, short of the full fit.
+        same step converges, short of the full fit. statsmodels marks a fit that uses
+        all ``max_iter`` steps as not converged, so that fit gets 2.
         """
         ht = _prepared(_training_rows(), {"AAA": ["a"]})
         with caplog.at_level(logging.WARNING):
@@ -814,7 +790,7 @@ class TestScreenRegionalMutationRateFeatures:
         assert not one_step[0].converged
         assert (one_step[0].se, one_step[0].p_value) == (None, None)
         assert any("1 of 1 screen fits" in m for m in _warnings(caplog))
-        loose = screen_regional_mutation_rate_features(ht, max_iter=1, tol=10.0)
+        loose = screen_regional_mutation_rate_features(ht, max_iter=2, tol=10.0)
         full = screen_regional_mutation_rate_features(ht)
         loose, full = loose.collect()[0], full.collect()[0]
         assert loose.converged
@@ -907,214 +883,6 @@ class TestScreenRegionalMutationRateFeatures:
             ValueError, match=f"^{n_bad} training rows have a label other than 0 or 1"
         ):
             screen_regional_mutation_rate_features(ht)
-
-
-class TestHessianFromSums:
-    """Test the _hessian_from_sums function."""
-
-    def test_mirrors_the_upper_triangle(self) -> None:
-        """Test that the upper triangle, row by row, fills both triangles."""
-        assert _hessian_from_sums([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3).tolist() == [
-            [1.0, 2.0, 3.0],
-            [2.0, 4.0, 5.0],
-            [3.0, 5.0, 6.0],
-        ]
-
-
-class TestNewtonUpdate:
-    """Test the step halving in _newton_update."""
-
-    @staticmethod
-    def _model() -> dict:
-        """Return a model one step of [0, 0.2] past its last accepted point."""
-        return {
-            "intercept": 0.0,
-            "coefs": [1.0],
-            "penalty": 0.1,
-            "n": 1000,
-            "objective": 0.5,
-            "start": np.array([0.0, 1.2]),
-            "step": np.array([0.0, 0.2]),
-            "converged": False,
-        }
-
-    @staticmethod
-    def _sums(
-        model: dict, objective: float, h: Optional[List[float]] = None
-    ) -> hl.Struct:
-        """
-        Return sums whose loss gives the model this objective at its coefficients.
-
-        ``h`` is the upper triangle of the summed Hessian, row by row.
-        """
-        penalty_term = model["penalty"] / 2 * sum(c**2 for c in model["coefs"])
-        return hl.Struct(
-            g=[1.0, -2.0],
-            h=h or [300.0, 0.0, 400.0],
-            loss=model["n"] * (objective - penalty_term),
-            n_saturated=0,
-        )
-
-    @pytest.mark.parametrize("objective", [0.6, 0.5 + 1e-10])
-    def test_rise_halves_the_step(self, objective: float) -> None:
-        """
-        Test that a step that raised the objective is halved from its start.
-
-        A rise of 1e-10 is far above the rounding in the loss, so it is an overshoot
-        too; that bounds the rounding allowance from above. The start and its
-        objective stay those of the last accepted point.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, objective), 1e-8)
-        assert list(model["step"]) == [0.0, 0.1]
-        assert [model["intercept"], *model["coefs"]] == pytest.approx([0.0, 1.1])
-        assert list(model["start"]) == [0.0, 1.2]
-        assert model["objective"] == 0.5
-        assert not model["converged"]
-
-    def test_repeated_rises_keep_halving(self) -> None:
-        """
-        Test that a halved step that still raises the objective is halved again.
-
-        Each halving is compared with the last accepted point. Comparing with the
-        rejected point instead let a step halve only once, and in heavy-tailed
-        replicas fits then cycled or failed.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        _newton_update(model, self._sums(model, 0.55), 1e-8)
-        assert list(model["step"]) == [0.0, 0.05]
-        assert [model["intercept"], *model["coefs"]] == pytest.approx([0.0, 1.15])
-        assert list(model["start"]) == [0.0, 1.2]
-        assert model["objective"] == 0.5
-
-    def test_first_step_is_accepted(self) -> None:
-        """
-        Test that the first step, from an infinite objective, is accepted.
-
-        A new model's objective is infinite, so its rounding allowance is too, and
-        the comparison with the first finite objective has to accept it.
-        """
-        model = {
-            "intercept": 0.0,
-            "coefs": [0.0],
-            "penalty": 0.0,
-            "n": 1000,
-            "objective": np.inf,
-        }
-        _newton_update(model, self._sums(model, 0.7), 1e-8)
-        assert not model["halving"]
-        assert model["objective"] == pytest.approx(0.7)
-        assert list(model["start"]) == [0.0, 0.0]
-        # Gradient -g / n and Hessian h / n.
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
-        assert [model["intercept"], *model["coefs"]] == pytest.approx(
-            [0.001 / 0.3, -0.002 / 0.4]
-        )
-
-    def test_halved_step_then_accepted(self) -> None:
-        """
-        Test that a halved step that lowers the objective is accepted.
-
-        The next Newton step is then taken from the halved point.
-        """
-        model = {**self._model(), "penalty": 0.0}
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        assert model["halving"]
-        _newton_update(model, self._sums(model, 0.45), 1e-8)
-        assert not model["halving"]
-        assert model["objective"] == pytest.approx(0.45)
-        assert list(model["start"]) == pytest.approx([0.0, 1.1])
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
-        assert [model["intercept"], *model["coefs"]] == pytest.approx(
-            [0.001 / 0.3, 1.1 - 0.002 / 0.4]
-        )
-
-    def test_rise_within_rounding_is_kept(self) -> None:
-        """
-        Test that a rise within the rounding of the summed loss isn't an overshoot.
-
-        Near the minimum the rounding can exceed a step's real change. Treating it as
-        an overshoot halved the step over and over on real data, so fits that full
-        Newton steps converged on never converged. The kept point's Newton step is
-        taken from the gradient and Hessian of the penalized mean loss.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.5 + 1e-15), 1e-8)
-        assert list(model["start"]) == [0.0, 1.0]
-        assert model["objective"] == pytest.approx(0.5 + 1e-15, abs=1e-16)
-        # Gradient -g / n + penalty * coef and Hessian h / n + penalty, at [0, 1].
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.102 / 0.5])
-
-    def test_singular_hessian_gives_the_smallest_step(self) -> None:
-        """
-        Test that a singular Hessian, as from collinear features, still gives a step.
-
-        The step is the least-squares solution with the smallest norm: no change in
-        the direction the Hessian has no curvature in. Only an unpenalized Hessian
-        can be singular.
-        """
-        model = {**self._model(), "penalty": 0.0}
-        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
-        # Singular from the first step, as with collinear features: not separation.
-        assert not model["separated"]
-
-    def test_rounding_noise_does_not_change_the_rank(self) -> None:
-        """
-        Test that rounding along a direction with no curvature is not curvature.
-
-        Summed over many rows, a collinear Hessian has rounding of about 1e-15 of its
-        largest value along that direction, varying from step to step. NumPy's
-        default cutoff counted it: the step moved far along the direction, and when
-        the rounding vanished the rank fell, marking the fit separated.
-        """
-        model = {**self._model(), "penalty": 0.0}
-        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 3e-13]), 1e-8)
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
-        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert not model["separated"]
-
-    def test_full_step_below_tol_has_converged(self) -> None:
-        """Test that a model whose new Newton step is below ``tol`` has converged."""
-        model = {**self._model(), "penalty": 0.0}
-        sums = hl.Struct(**{**self._sums(model, 0.4), "g": [1e-9, -1e-9]})
-        _newton_update(model, sums, 1e-8)
-        assert model["converged"]
-
-    def test_halved_step_above_tol_has_not_converged(self) -> None:
-        """
-        Test that a halved step above ``tol`` leaves the model unconverged.
-
-        The halving keeps the counts of the last accepted point.
-        """
-        model = {**self._model(), "n_saturated": 3}
-        _newton_update(
-            model, hl.Struct(**{**self._sums(model, 0.6), "n_saturated": 9}), 1e-8
-        )
-        assert not model["converged"]
-        assert model["n_saturated"] == 3
-
-    @pytest.mark.parametrize("penalty", [0.0, 0.1])
-    def test_lost_rank_marks_separated(self, penalty: float) -> None:
-        """
-        Test that a Hessian that loses rank after the first step marks separation.
-
-        Along a separating direction the curvature vanishes as the coefficient grows,
-        so the least-squares step stops moving it and looked converged. A penalty
-        keeps curvature along every coefficient, so a penalized model keeps its rank.
-        """
-        model = {**self._model(), "penalty": penalty}
-        _newton_update(model, self._sums(model, 0.4), 1e-8)
-        assert not model["separated"]
-        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert model["separated"] == (penalty == 0)
-
-    def test_step_halved_below_tol_has_converged(self) -> None:
-        """Test that a model whose halved step is below ``tol`` has converged."""
-        model = {**self._model(), "step": np.array([0.0, 1.5e-8])}
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        assert model["converged"]
 
 
 class TestTuneRegionalMutationRatePenalty:

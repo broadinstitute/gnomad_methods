@@ -13,6 +13,15 @@ each context.
 The models are fit by Newton's method in Hail: each step aggregates every context's
 gradient, Hessian, and loss over the training Table, and only the small per-context
 linear systems are solved on the driver. A step that raises the loss is halved.
+
+The functions are used in this order:
+
+1. :func:`prepare_regional_mutation_rate_training_ht` builds the training Table.
+2. :func:`fit_regional_mutation_rate_models` fits a model for each context.
+3. :func:`regional_mutation_rate_expr` gets each window's rate in each context.
+4. :func:`regional_mutation_rate_normalization_factors_agg_expr` aggregates each
+   context's normalization factor over a set of sites.
+5. :func:`normalize_regional_mutation_rate_expr` divides the rates by the factors.
 """
 
 import logging
@@ -60,6 +69,11 @@ _MODEL_EXPR_TYPE = hl.tstruct(
     coefs=hl.tarray(hl.tfloat64),
     intercept=hl.tfloat64,
 )
+"""
+Type of a model in :func:`_models_by_group_expr`, for evaluating it on rows.
+
+``positions`` are the positions of the model's features in a row's ``x``.
+"""
 
 
 def _models_by_group_expr(
@@ -414,7 +428,8 @@ def _newton_update(model: Dict[str, Any], sums: hl.Struct, tol: float) -> None:
     least squares, so collinear features, which leave the Hessian singular, still
     give the smallest step that solves it. The model has converged when a step, full
     or halved, changes no coefficient by more than ``tol``; a halved step that small
-    means no step lowers the loss by more than its rounding.
+    means no step along the Newton direction lowers the loss by more than its
+    rounding.
 
     The Hessian's rank at the first step is kept. If it later falls, a direction has
     lost its curvature: along it the fitted probabilities of some rows are being
@@ -545,8 +560,8 @@ def fit_regional_mutation_rate_models(
 
     The fit is by Newton's method, and each step is a pass over ``ht``, so ``ht``
     should be read from disk or checkpointed. A step that raises the loss is halved
-    and tried again. A fit whose last step was halved, because the halved step fell
-    below ``tol`` or ``max_iter`` ran out, keeps its last accepted coefficients.
+    and tried again. A fit that runs out of steps (``max_iter``), or whose last step
+    was halved, keeps its last accepted coefficients.
     Each step is solved by least squares, so collinear features still fit: their
     coefficients aren't unique, but the model's predictions are. Features that
     separate the labels, even in part, leave the loss without a minimum: the

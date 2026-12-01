@@ -6,6 +6,8 @@ from typing import Dict, List, Optional, Union
 import hail as hl
 import numpy as np
 import pytest
+import scipy.stats
+import statsmodels.api as sm
 
 from gnomad.utils.constraint import (
     MODELS_HT_SCHEMA,
@@ -15,11 +17,7 @@ from gnomad.utils.constraint import (
     regional_mutation_rate_expr,
     regional_mutation_rate_normalization_factors_agg_expr,
 )
-from gnomad.utils.constraint.regional_mutation_rate import (
-    _hessian_from_sums,
-    _newton_update,
-    logger,
-)
+from gnomad.utils.constraint.regional_mutation_rate import logger
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -32,6 +30,15 @@ ROW_TYPE = hl.tstruct(
     context=hl.tstr,
 )
 """Row type of the test training Tables."""
+
+
+GRADIENT_TOL = {"fit_regularized": 1e-5, "newton": 1e-12}
+"""
+How close to 0 the gradient of the mean log loss is at an unpenalized fit, by method.
+
+``fit_regularized`` (Gnocchi's call) stops when SLSQP changes the loss by less than
+1e-10, at a gradient of about 1e-6; Newton's method gets to rounding.
+"""
 
 
 def _expit(x: np.ndarray) -> np.ndarray:
@@ -158,6 +165,23 @@ def _log_loss(y: np.ndarray, p: np.ndarray) -> float:
     return float(-np.sum(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
 
+def _raise_on_n_rows(monkeypatch: pytest.MonkeyPatch, n_rows: int) -> None:
+    """
+    Make statsmodels' ``fit_regularized`` raise LinAlgError on fits of ``n_rows`` rows.
+
+    statsmodels raises it on a singular or non-finite Hessian; the row count picks
+    which fit does.
+    """
+    original = sm.Logit.fit_regularized
+
+    def fit_regularized(self, *args, **kwargs):
+        if self.exog.shape[0] == n_rows:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(sm.Logit, "fit_regularized", fit_regularized)
+
+
 def _warnings(caplog: pytest.LogCaptureFixture) -> list:
     """Return the warning messages the regional mutation rate module logged."""
     return [
@@ -243,37 +267,78 @@ class TestFitRegionalMutationRateModels:
         residual = _predict(model, x) - y
         return np.r_[residual.mean(), z.T @ residual / len(y)]
 
-    def test_minimizes_the_log_loss(self) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_minimizes_the_log_loss(self, method: str) -> None:
         """
         Test that the fit minimizes the mean log loss.
 
         The gradient of the mean log loss, with the features standardized with the
-        stored ``mean`` and ``sd`` (ddof=0), is 0 at the fit.
+        stored ``mean`` and ``sd`` (ddof=0), is 0 at the fit, to the precision of the
+        method (:data:`GRADIENT_TOL`).
         """
         rows = _training_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b"]}), unpenalized_method=method
+            )
         )["AAA"]
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0], abs=1e-12)
+        assert self._gradient(rows, model) == pytest.approx(
+            [0, 0, 0], abs=GRADIENT_TOL[method]
+        )
         _, x = _arrays(rows, ["a", "b"])
         assert model.mean == pytest.approx(list(x.mean(axis=0)))
         assert model.sd == pytest.approx(list(x.std(axis=0)))
         assert model.converged
         assert model.ave == pytest.approx(_expit(model.intercept))
 
-    def test_step_halving(self) -> None:
+    def test_default_is_gnocchis_statsmodels_call(self) -> None:
         """
-        Test that the fit reaches the minimum where full Newton steps overshoot.
+        Test that the unpenalized fit by default is the statsmodels call Gnocchi made.
 
-        On these heavy-tailed rows, a full step raises the loss, so it has to be
-        halved.
+        Gnocchi's models, and Ruchit's refits, call
+        ``sm.Logit(y, sm.add_constant(z)).fit_regularized(method="l1", alpha=0.0)``
+        on the standardized features, rotated by a PCA that keeps every component,
+        which doesn't change an unpenalized fit's predictions.
+        """
+        rows = _training_rows()
+        model = _models(
+            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+        )["AAA"]
+        y, x = _arrays(rows, ["a", "b"])
+        z = scipy.stats.zscore(x)
+        gnocchi = sm.Logit(y, sm.add_constant(z, has_constant="add")).fit_regularized(
+            method="l1", alpha=0.0, disp=False
+        )
+        assert [model.intercept, *model.coefs] == pytest.approx(
+            list(gnocchi.params), rel=1e-9
+        )
+
+    def test_unknown_unpenalized_method_raises(self) -> None:
+        """Test that the fit rejects an unknown method."""
+        ht = _prepared(_training_rows(), {"AAA": ["a", "b"]})
+        with pytest.raises(ValueError, match="unpenalized_method must be one of"):
+            fit_regional_mutation_rate_models(ht, unpenalized_method="bfgs")
+
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_heavy_tailed_features(self, method: str) -> None:
+        """
+        Test that the fit reaches the minimum on heavy-tailed rows.
+
+        statsmodels' Newton's method has no step halving. From its start at 0 it
+        reaches the minimum on these rows; from the label rate's intercept, where the
+        Hail fit started, its first step overshot to a singular Hessian and it raised
+        an error. SLSQP, which ``fit_regularized`` uses, searches along each step.
         """
         rows = _heavy_tailed_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), unpenalized_method=method
+            )
         )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
+        assert self._gradient(rows, model) == pytest.approx(
+            [0, 0, 0, 0], abs=GRADIENT_TOL[method]
+        )
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf")])
     def test_non_finite_features_raise(self, value: float) -> None:
@@ -285,8 +350,9 @@ class TestFitRegionalMutationRateModels:
         """
         rows = _training_rows()
         rows[3]["a"] = value
+        ht = _prepared(rows, {"AAA": ["a", "b"]})
         with pytest.raises(ValueError, match="1 training rows have a NaN or infinite"):
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+            fit_regional_mutation_rate_models(ht)
 
     @pytest.mark.parametrize("label", [2.0, float("nan")])
     def test_labels_must_be_0_or_1(self, label: float) -> None:
@@ -305,94 +371,102 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    @pytest.mark.parametrize("max_iter", [2, 3])
-    def test_stopped_early_keeps_the_last_accepted_point(self, max_iter: int) -> None:
-        """
-        Test that a fit that runs out of steps keeps its last accepted point.
-
-        On the heavy-tailed rows the first Newton step is accepted and the second
-        overshoots. Stopped after the second step is taken (2 passes) or while it is
-        halved (3 passes), the fit returns the coefficients it last accepted, one
-        Newton step from the start, rather than a point it never evaluated.
-        """
-        rows = _heavy_tailed_rows()
-        model = _models(
-            fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), max_iter=max_iter
-            )
-        )["AAA"]
-        assert not model.converged
-        # One Newton step from the start: the label rate's intercept, coefficients 0.
-        # solve(H, g) on the summed terms is the module's lstsq step on the means.
-        y, x = _arrays(rows, ["a", "b", "c"])
-        v = np.c_[np.ones(len(y)), (x - x.mean(axis=0)) / x.std(axis=0)]
-        start = np.r_[np.log(y.sum() / (len(y) - y.sum())), np.zeros(3)]
-        p = _expit(v @ start)
-        step = np.linalg.solve((v.T * p * (1 - p)) @ v, v.T @ (y - p))
-        assert [model.intercept, *model.coefs] == pytest.approx(list(start + step))
-
-    def test_collinear_features(self) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_collinear_features(
+        self, caplog: pytest.LogCaptureFixture, method: str
+    ) -> None:
         """
         Test that exactly collinear features still fit, with the same predictions.
 
-        ``c`` is a linear function of ``a``, so the Hessian is singular. The
-        least-squares steps split ``a``'s effect between ``a`` and ``c``, and predict
-        what the model without ``c`` does.
+        ``c`` is a linear function of ``a``, so the Hessian is singular. With
+        ``newton``, statsmodels adds a ridge of 1e-10 to it and solves with
+        ``numpy.linalg.solve``. On these rows that converged on macOS but raised
+        LinAlgError in CI on Linux, which leaves the context without a model, with a
+        warning; on 2,000 rows like these 3 of 8 seeds didn't converge on macOS. A fit
+        predicts what the model without ``c`` does, to the precision of the method.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
-        model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
-        )["AAA"]
+        with caplog.at_level(logging.WARNING):
+            collinear = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}),
+                    unpenalized_method=method,
+                )
+            )
+        if method == "newton" and "AAA" not in collinear:
+            assert any(
+                "raised LinAlgError" in m and "AAA" in m for m in _warnings(caplog)
+            )
+            return
+        model = collinear["AAA"]
         without_c = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b"]}), unpenalized_method=method
+            )
         )["AAA"]
         _, x = _arrays(rows, ["a", "b", "c"])
         assert model.converged
         assert list(_predict(model, x)) == pytest.approx(
-            list(_predict(without_c, x[:, :2]))
+            list(_predict(without_c, x[:, :2])),
+            rel=1e-4 if method == "fit_regularized" else 1e-6,
         )
 
-    def test_collinear_features_in_one_partition(self) -> None:
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "fit_regularized",
+            pytest.param(
+                "newton",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    reason="statsmodels' Newton adds only an absolute ridge of 1e-10 to"
+                    " a nearly singular Hessian, so its steps keep moving along the"
+                    " near-null direction.",
+                ),
+            ),
+        ],
+    )
+    def test_near_duplicate_features_converge(self, method: str) -> None:
         """
-        Test that collinear features converge when all their rows share a partition.
+        Test that a feature duplicated up to tiny noise still converges.
 
-        Summed over 5,000 rows in one partition, the Hessian's rounding along the
-        direction with no curvature was large enough for NumPy's default cutoff to
-        count it as curvature, so this fit didn't converge.
+        ``b`` is ``a`` plus noise with sd 1e-6, so the Hessian is nearly singular.
+        The Hail fit, which counts singular values below 1e-10 of the largest as 0,
+        converges in 5 steps, and so does SLSQP.
         """
-        rng = np.random.default_rng(1)
-        a, b = rng.normal(size=5000), rng.normal(size=5000)
-        y = rng.random(5000) < _expit(-2 + 0.5 * a - 0.3 * b)
+        rng = np.random.default_rng(0)
+        a, c = rng.normal(size=5000), rng.normal(size=5000)
+        b = a + 1e-6 * rng.normal(size=5000)
+        y = rng.random(5000) < _expit(-2 + 0.5 * a - 0.3 * c)
         rows = [
             {
                 "y": int(y_i),
                 "a": float(a_i),
                 "b": float(b_i),
-                "c": float(a_i + b_i),
+                "c": float(c_i),
                 "context": "AAA",
             }
-            for y_i, a_i, b_i in zip(y, a, b)
+            for y_i, a_i, b_i, c_i in zip(y, a, b, c)
         ]
-        ht = hl.Table.parallelize(rows, ROW_TYPE, n_partitions=1)
         model = _models(
             fit_regional_mutation_rate_models(
-                prepare_regional_mutation_rate_training_ht(ht, ["a", "b", "c"])
+                _prepared(rows, ["a", "b", "c"]), unpenalized_method=method
             )
         )["AAA"]
         assert model.converged
 
     def test_separated_labels(self, caplog: pytest.LogCaptureFixture) -> None:
         """
-        Test that a fit whose features separate the labels is flagged and logged.
+        Test that with ``newton`` a fit whose features separate the labels is flagged.
 
-        The log loss of these rows has no minimum. As ``c``'s coefficient grows, the
-        curvature along it vanishes, the least-squares steps stop moving it, and the
-        fit looked converged at an arbitrary coefficient.
+        The log loss of these rows has no minimum, so statsmodels' Newton steps keep
+        moving ``c``'s coefficient and run out of iterations.
         """
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]})
+                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}),
+                    unpenalized_method="newton",
                 )
             )["AAA"]
         assert not model.converged
@@ -401,8 +475,44 @@ class TestFitRegionalMutationRateModels:
             for m in _warnings(caplog)
         )
 
+    def test_separated_labels_with_fit_regularized(self) -> None:
+        """
+        Test that Gnocchi's ``fit_regularized`` reports a separated fit as converged.
+
+        SLSQP stops normally on these rows, though the log loss has no minimum, so
+        the fit isn't flagged; only ``newton`` flags it.
+        """
+        model = _models(
+            fit_regional_mutation_rate_models(
+                _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]})
+            )
+        )["AAA"]
+        assert model.converged
+
+    def test_fit_that_raises_has_no_model(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a context whose fit raises LinAlgError gets no model, with a warning.
+
+        The error stopped every context's fit. As in Ruchit's refits, the context is
+        left without a model instead, so it gets a rate of 1.0.
+        """
+        rows = _training_rows() + _training_rows(n=1500, seed=1, context="ACG")
+        _raise_on_n_rows(monkeypatch, 1500)
+        with caplog.at_level(logging.WARNING):
+            models = _models(
+                fit_regional_mutation_rate_models(_prepared(rows, ["a", "b"]))
+            )
+        assert sorted(models) == ["AAA"]
+        assert any(
+            "raised LinAlgError" in m and "ACG (Singular matrix)" in m
+            for m in _warnings(caplog)
+        )
+
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_rounded_probabilities_are_logged(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, method: str
     ) -> None:
         """
         Test that fitted probabilities of 0 or 1 at a real minimum are only logged.
@@ -415,11 +525,13 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), unpenalized_method=method
                 )
             )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model) == pytest.approx([0, 0, 0, 0], abs=1e-12)
+        assert self._gradient(rows, model) == pytest.approx(
+            [0, 0, 0, 0], abs=GRADIENT_TOL[method]
+        )
         assert any(
             "AAA: 4 training rows have a fitted probability numerically 0 or 1" in m
             for m in _warnings(caplog)
@@ -575,203 +687,6 @@ class TestFitRegionalMutationRateModels:
             )[context]
             for field in ["mean", "sd", "coefs", "intercept"]:
                 assert models[context][field] == pytest.approx(alone[field])
-
-
-class TestHessianFromSums:
-    """Test the _hessian_from_sums function."""
-
-    def test_mirrors_the_upper_triangle(self) -> None:
-        """Test that the upper triangle, row by row, fills both triangles."""
-        assert _hessian_from_sums([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3).tolist() == [
-            [1.0, 2.0, 3.0],
-            [2.0, 4.0, 5.0],
-            [3.0, 5.0, 6.0],
-        ]
-
-
-class TestNewtonUpdate:
-    """Test the step halving in _newton_update."""
-
-    @staticmethod
-    def _model() -> dict:
-        """Return a model one step of [0, 0.2] past its last accepted point."""
-        return {
-            "intercept": 0.0,
-            "coefs": [1.0],
-            "n": 1000,
-            "objective": 0.5,
-            "start": np.array([0.0, 1.2]),
-            "step": np.array([0.0, 0.2]),
-            "converged": False,
-        }
-
-    @staticmethod
-    def _sums(
-        model: dict, objective: float, h: Optional[List[float]] = None
-    ) -> hl.Struct:
-        """
-        Return sums whose loss gives the model this mean log loss.
-
-        ``h`` is the upper triangle of the summed Hessian, row by row.
-        """
-        return hl.Struct(
-            g=[1.0, -2.0],
-            h=h or [300.0, 0.0, 400.0],
-            loss=model["n"] * objective,
-            n_saturated=0,
-        )
-
-    @pytest.mark.parametrize("objective", [0.6, 0.5 + 1e-10])
-    def test_rise_halves_the_step(self, objective: float) -> None:
-        """
-        Test that a step that raised the objective is halved from its start.
-
-        A rise of 1e-10 is far above the rounding in the loss, so it is an overshoot
-        too; that bounds the rounding allowance from above. The start and its
-        objective stay those of the last accepted point.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, objective), 1e-8)
-        assert list(model["step"]) == [0.0, 0.1]
-        assert [model["intercept"], *model["coefs"]] == pytest.approx([0.0, 1.1])
-        assert list(model["start"]) == [0.0, 1.2]
-        assert model["objective"] == 0.5
-        assert not model["converged"]
-
-    def test_repeated_rises_keep_halving(self) -> None:
-        """
-        Test that a halved step that still raises the objective is halved again.
-
-        Each halving is compared with the last accepted point. Comparing with the
-        rejected point instead let a step halve only once, and in heavy-tailed
-        replicas fits then cycled or failed.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        _newton_update(model, self._sums(model, 0.55), 1e-8)
-        assert list(model["step"]) == [0.0, 0.05]
-        assert [model["intercept"], *model["coefs"]] == pytest.approx([0.0, 1.15])
-        assert list(model["start"]) == [0.0, 1.2]
-        assert model["objective"] == 0.5
-
-    def test_first_step_is_accepted(self) -> None:
-        """
-        Test that the first step, from an infinite objective, is accepted.
-
-        A new model's objective is infinite, so its rounding allowance is too, and
-        the comparison with the first finite objective has to accept it.
-        """
-        model = {"intercept": 0.0, "coefs": [0.0], "n": 1000, "objective": np.inf}
-        _newton_update(model, self._sums(model, 0.7), 1e-8)
-        assert not model["halving"]
-        assert model["objective"] == pytest.approx(0.7)
-        assert list(model["start"]) == [0.0, 0.0]
-        # Gradient -g / n and Hessian h / n.
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
-        assert [model["intercept"], *model["coefs"]] == pytest.approx(
-            [0.001 / 0.3, -0.002 / 0.4]
-        )
-
-    def test_halved_step_then_accepted(self) -> None:
-        """
-        Test that a halved step that lowers the objective is accepted.
-
-        The next Newton step is then taken from the halved point.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        assert model["halving"]
-        _newton_update(model, self._sums(model, 0.45), 1e-8)
-        assert not model["halving"]
-        assert model["objective"] == pytest.approx(0.45)
-        assert list(model["start"]) == pytest.approx([0.0, 1.1])
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
-        assert [model["intercept"], *model["coefs"]] == pytest.approx(
-            [0.001 / 0.3, 1.1 - 0.002 / 0.4]
-        )
-
-    def test_rise_within_rounding_is_kept(self) -> None:
-        """
-        Test that a rise within the rounding of the summed loss isn't an overshoot.
-
-        Near the minimum the rounding can exceed a step's real change. Treating it as
-        an overshoot halved the step over and over on real data, so fits that full
-        Newton steps converged on never converged. The kept point's Newton step is
-        taken from the gradient and Hessian of the mean loss.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.5 + 1e-15), 1e-8)
-        assert list(model["start"]) == [0.0, 1.0]
-        assert model["objective"] == pytest.approx(0.5 + 1e-15, abs=1e-16)
-        # Gradient -g / n and Hessian h / n.
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.002 / 0.4])
-
-    def test_singular_hessian_gives_the_smallest_step(self) -> None:
-        """
-        Test that a singular Hessian, as from collinear features, still gives a step.
-
-        The step is the least-squares solution with the smallest norm: no change in
-        the direction the Hessian has no curvature in.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
-        # Singular from the first step, as with collinear features: not separation.
-        assert not model["separated"]
-
-    def test_rounding_noise_does_not_change_the_rank(self) -> None:
-        """
-        Test that rounding along a direction with no curvature is not curvature.
-
-        Summed over many rows, a collinear Hessian has rounding of about 1e-15 of its
-        largest value along that direction, varying from step to step. NumPy's
-        default cutoff counted it: the step moved far along the direction, and when
-        the rounding vanished the rank fell, marking the fit separated.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.4, h=[300.0, 0.0, 3e-13]), 1e-8)
-        assert list(model["step"]) == pytest.approx([-0.001 / 0.3, 0.0])
-        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert not model["separated"]
-
-    def test_full_step_below_tol_has_converged(self) -> None:
-        """Test that a model whose new Newton step is below ``tol`` has converged."""
-        model = self._model()
-        sums = hl.Struct(**{**self._sums(model, 0.4), "g": [1e-9, -1e-9]})
-        _newton_update(model, sums, 1e-8)
-        assert model["converged"]
-
-    def test_halved_step_above_tol_has_not_converged(self) -> None:
-        """
-        Test that a halved step above ``tol`` leaves the model unconverged.
-
-        The halving keeps the counts of the last accepted point.
-        """
-        model = {**self._model(), "n_saturated": 3}
-        _newton_update(
-            model, hl.Struct(**{**self._sums(model, 0.6), "n_saturated": 9}), 1e-8
-        )
-        assert not model["converged"]
-        assert model["n_saturated"] == 3
-
-    def test_lost_rank_marks_separated(self) -> None:
-        """
-        Test that a Hessian that loses rank after the first step marks separation.
-
-        Along a separating direction the curvature vanishes as the coefficient grows,
-        so the least-squares step stops moving it and looked converged.
-        """
-        model = self._model()
-        _newton_update(model, self._sums(model, 0.4), 1e-8)
-        assert not model["separated"]
-        _newton_update(model, self._sums(model, 0.3, h=[300.0, 0.0, 0.0]), 1e-8)
-        assert model["separated"]
-
-    def test_step_halved_below_tol_has_converged(self) -> None:
-        """Test that a model whose halved step is below ``tol`` has converged."""
-        model = {**self._model(), "step": np.array([0.0, 1.5e-8])}
-        _newton_update(model, self._sums(model, 0.6), 1e-8)
-        assert model["converged"]
 
 
 def _features_ht(rows: list) -> hl.Table:

@@ -306,7 +306,7 @@ class TestFitRegionalMutationRateModels:
 
     @pytest.mark.parametrize(
         "penalty, method",
-        [(None, "fit_regularized"), (None, "newton"), (20.0, None), (600.0, None)],
+        [(None, "fit_regularized"), (None, "newton"), (20.0, None), (600, None)],
     )
     def test_minimizes_the_penalized_log_loss(
         self, penalty: Optional[float], method: Optional[str]
@@ -317,7 +317,8 @@ class TestFitRegionalMutationRateModels:
         The gradient of that objective, with the intercept unpenalized and the
         features standardized with the stored ``mean`` and ``sd`` (ddof=0), is 0 at
         the fit, to the precision of the method (:data:`GRADIENT_TOL`), on the scale
-        of the mean log loss. With no penalty given, there is none. The models Table records the penalty.
+        of the mean log loss. With no penalty given, there is none. The models Table
+        records the penalty as a float64, also when it is given as an int.
         scikit-learn's L-BFGS, which fits with a penalty, stops at a gradient of about
         1e-9, so the penalized fits are checked to 1e-8.
         """
@@ -328,7 +329,8 @@ class TestFitRegionalMutationRateModels:
             if penalty is None
             else fit_regional_mutation_rate_models(ht, penalty)
         )
-        assert hl.eval(models_ht.ridge_penalty) == (penalty or 0.0)
+        assert models_ht.ridge_penalty.dtype == hl.tfloat64
+        assert hl.eval(models_ht.ridge_penalty) == float(penalty or 0.0)
         model = _models(models_ht)["AAA"]
         assert self._gradient(rows, model, penalty or 0.0) == pytest.approx(
             [0, 0, 0], abs=1e-8 if penalty else GRADIENT_TOL[method]
@@ -865,7 +867,8 @@ class TestScreenRegionalMutationRateFeatures:
         else:
             fit = sm.Logit(y, z).fit(method="newton", disp=False)
         assert r.converged
-        assert r.coef == pytest.approx(fit.params[1], rel=1e-6)
+        # A noise feature's coefficient is near 0, where rel alone is very tight.
+        assert r.coef == pytest.approx(fit.params[1], rel=1e-6, abs=1e-9)
         assert r.se == pytest.approx(fit.bse[1], rel=1e-6)
         assert r.coef / r.se == pytest.approx(fit.tvalues[1], rel=1e-6)
         assert np.log(r.p_value) == pytest.approx(np.log(fit.pvalues[1]), rel=1e-6)
@@ -902,19 +905,32 @@ class TestScreenRegionalMutationRateFeatures:
         Test that each feature is fit on the rows where it is defined.
 
         A row missing ``a`` still counts for ``b``, as each feature was screened on
-        its own rows in Gnocchi, so ``b``'s screen matches the fit on all the rows.
+        its own rows in Gnocchi: ``a`` matches statsmodels' fit on the rows that have
+        it, and ``b`` the fit on all the rows.
         """
         rows = _training_rows()
         for r in rows[:100]:
             r["a"] = None
         screen = self._screen(_prepared(rows, {"AAA": ["a", "b"]}))
-        assert screen[("AAA", "a")].n == len(rows) - 100
-        assert screen[("AAA", "a")].n_mutated == sum(r["y"] for r in rows[100:])
-        assert screen[("AAA", "b")].n == len(rows)
-        all_rows = self._screen(_prepared(_training_rows(), {"AAA": ["b"]}))
-        assert screen[("AAA", "b")].p_value == pytest.approx(
-            all_rows[("AAA", "b")].p_value
+        self._check_statsmodels(
+            screen[("AAA", "a")], rows[100:], "a", "fit_regularized"
         )
+        self._check_statsmodels(screen[("AAA", "b")], rows, "b", "fit_regularized")
+
+    def test_rows_missing_the_label_or_context_are_left_out(self) -> None:
+        """
+        Test that rows with a missing label or context aren't counted or fit.
+
+        The screen drops them in its own filter, since it keeps rows missing a
+        feature. With one feature list, a row with a missing context still has its
+        features, so only that filter drops it.
+        """
+        rows = _training_rows()
+        extra = [{**r, "y": None} for r in _training_rows(n=200, seed=7)] + [
+            {**r, "context": None} for r in _training_rows(n=50, seed=8)
+        ]
+        screen = self._screen(_prepared(rows + extra, ["a"]))
+        self._check_statsmodels(screen[("AAA", "a")], rows, "a", "fit_regularized")
 
     def test_separating_feature_has_no_p_value(
         self, caplog: pytest.LogCaptureFixture
@@ -922,8 +938,9 @@ class TestScreenRegionalMutationRateFeatures:
         """
         Test that with ``newton`` a fit that doesn't converge has no p-value, logged.
 
-        ``c`` separates the labels in part, so its log loss has no minimum. The
-        other features' fits are unaffected.
+        ``c`` separates the labels in part, so its log loss has no minimum, and its
+        coefficient, where the steps stopped, is missing too. The other features'
+        fits are unaffected.
         """
         with caplog.at_level(logging.WARNING):
             screen = self._screen(
@@ -931,7 +948,7 @@ class TestScreenRegionalMutationRateFeatures:
             )
         c = screen[("AAA", "c")]
         assert not c.converged
-        assert (c.se, c.p_value) == (None, None)
+        assert (c.coef, c.se, c.p_value) == (None, None, None)
         assert screen[("AAA", "a")].converged
         assert screen[("AAA", "a")].p_value < 1e-10
         assert any(
@@ -1020,7 +1037,11 @@ class TestScreenRegionalMutationRateFeatures:
                 ht, max_iter=1, unpenalized_method=method
             ).collect()
         assert not one_step[0].converged
-        assert (one_step[0].se, one_step[0].p_value) == (None, None)
+        assert (one_step[0].coef, one_step[0].se, one_step[0].p_value) == (
+            None,
+            None,
+            None,
+        )
         assert any("1 of 1 screen fits" in m for m in _warnings(caplog))
         loose = screen_regional_mutation_rate_features(
             ht, max_iter=2, tol=10.0, unpenalized_method=method
@@ -1074,9 +1095,11 @@ class TestScreenRegionalMutationRateFeatures:
         assert hl.eval(per_context_ht.features) == features
         per_context = {(r.context, r.feature): r for r in per_context_ht.collect()}
         assert sorted(per_context) == [("AAA", "a"), ("ACG", "b")]
-        aaa_only = self._screen(_prepared(rows[:2000], {"AAA": ["a"]}))
-        assert per_context[("AAA", "a")].p_value == pytest.approx(
-            aaa_only[("AAA", "a")].p_value
+        self._check_statsmodels(
+            per_context[("AAA", "a")], rows[:2000], "a", "fit_regularized"
+        )
+        self._check_statsmodels(
+            per_context[("ACG", "b")], rows[2000:4000], "b", "fit_regularized"
         )
         one_list_ht = screen_regional_mutation_rate_features(_prepared(rows, ["a"]))
         assert hl.eval(one_list_ht.features) == {
@@ -1331,6 +1354,73 @@ class TestTuneRegionalMutationRatePenalty:
         )
         assert ht.aggregate(hl.agg.counter(ht.penalty)) == {0.3: 2}
 
+    def test_penalty_grid_types(self) -> None:
+        """
+        Test that the penalties can be a numpy array or a generator, as well as a list.
+
+        ``if not penalties`` raised numpy's ambiguous truth value error on an array,
+        and said no penalties were given for ``np.array([0.0])``; a generator was used
+        up by the checks and left nothing to fit.
+        """
+        ht = _prepared(_training_rows(seed=2), {"AAA": ["a", "b"]}, fold=True)
+        grid = np.logspace(0, 2, 3)
+
+        def tried(penalties) -> List[float]:
+            tuning = tune_regional_mutation_rate_penalty(ht, penalties)
+            return sorted(set(tuning.penalty.collect()))
+
+        assert tried(grid) == tried(p for p in grid) == [1.0, 10.0, 100.0]
+        assert tried(np.array([0.0])) == [0.0]
+
+    def test_tol(self) -> None:
+        """
+        Test that ``tol`` reaches the tuning fits.
+
+        With a gradient tolerance of 10, scikit-learn's L-BFGS stops at its start, so
+        the held-out loss differs from the full fit's.
+        """
+        ht = _prepared(_training_rows(seed=2), {"AAA": ["a", "b"]}, fold=True)
+        loss = {
+            tol: {
+                r.fold: r.log_loss
+                for r in tune_regional_mutation_rate_penalty(
+                    ht, [30.0], tol=tol
+                ).collect()
+            }
+            for tol in [None, 10.0]
+        }
+        for fold in ["even", "odd"]:
+            assert loss[10.0][fold] != pytest.approx(loss[None][fold], rel=1e-3)
+
+    def test_context_with_no_held_out_rows(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a context and fold with no held-out rows is logged and left out.
+
+        ACG has rows in the odd fold only: its even fold has a model, fit on its odd
+        rows, but nothing to score it on, and its odd fold has no training rows.
+        """
+        rows = _training_rows(seed=2) + [
+            r for r in _training_rows(seed=3, context="ACG") if r["fold"] == "odd"
+        ]
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(rows, ["a", "b"], fold=True), [30.0]
+            )
+        assert sorted((r.context, r.fold) for r in ht.collect()) == [
+            ("AAA", "even"),
+            ("AAA", "odd"),
+        ]
+        assert any(
+            "no rows in these folds" in m and m.endswith(": ACG (even).")
+            for m in _warnings(caplog)
+        )
+        assert any(
+            "no tuning model" in m and m.endswith(": ACG (odd).")
+            for m in _warnings(caplog)
+        )
+
     def test_too_strong_penalty_loses(self) -> None:
         """Test that a penalty that flattens a real effect has a higher held-out loss."""
         ht = tune_regional_mutation_rate_penalty(
@@ -1503,6 +1593,34 @@ class TestChooseRegionalMutationRatePenalty:
                 )
             )
         with pytest.raises(ValueError, match="weren't all scored on the same"):
+            choose_regional_mutation_rate_penalty(ht, 1.0)
+
+    @pytest.mark.parametrize("same_n_test", [True, False])
+    def test_repeated_rows_raise(self, same_n_test: bool) -> None:
+        """
+        Test that a penalty with two rows for a context and fold raises.
+
+        The check compared sets of (context, fold, n_test), so a repeated row, e.g.
+        from joining two tuning runs that share a penalty, passed while doubling that
+        penalty's summed loss. A repeat with another number of held-out rows is
+        caught too.
+        """
+        ht = self._tuning_ht()
+        extra = ht.filter((ht.penalty == 0.3) & (ht.context == "ACG"))
+        if not same_n_test:
+            extra = extra.annotate(n_test=hl.int64(11))
+        with pytest.raises(ValueError, match=r"more than one row.*\[0.3\]"):
+            choose_regional_mutation_rate_penalty(ht.union(extra), 1.0)
+
+    def test_missing_loss_raises(self) -> None:
+        """Test that a missing log loss raises; hl.agg.sum skipped it, adding 0."""
+        ht = self._tuning_ht()
+        ht = ht.annotate(
+            log_loss=hl.or_missing(
+                ~((ht.penalty == 1.0) & (ht.context == "ACG")), ht.log_loss
+            )
+        )
+        with pytest.raises(ValueError, match=r"missing log loss: \[1.0\]"):
             choose_regional_mutation_rate_penalty(ht, 1.0)
 
     def test_non_finite_loss_raises(self) -> None:

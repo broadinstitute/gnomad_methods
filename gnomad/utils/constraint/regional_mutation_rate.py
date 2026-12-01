@@ -525,10 +525,12 @@ def _check_penalties(penalties: List[float]) -> None:
     """
     Check that ridge penalties were given and that each is finite and at least 0.
 
-    :param penalties: Ridge penalties.
+    :param penalties: Ridge penalties, as a list.
     :return: None.
     """
-    if not penalties:
+    # len, not truthiness: a numpy array's truth value is ambiguous, and
+    # np.array([0.0]) is falsy.
+    if len(penalties) == 0:
         raise ValueError("No ridge penalties were given.")
     bad = [p for p in penalties if not (np.isfinite(p) and p >= 0)]
     if bad:
@@ -685,8 +687,8 @@ def screen_regional_mutation_rate_features(
     gives its standard error and two-sided p-value. The rows are collected to the
     driver in one pass.
 
-    A fit that doesn't converge has a missing ``se`` and ``p_value``, so a cutoff on
-    the p-value never selects it; these fits are counted in a warning. With
+    A fit that doesn't converge has a missing ``coef``, ``se``, and ``p_value``, so a
+    cutoff on the p-value never selects it; these fits are counted in a warning. With
     ``"newton"`` that includes a feature that separates the labels; with
     ``"fit_regularized"`` such a fit usually converges, with a large standard error.
     A fit that raises numpy's LinAlgError (a singular or non-finite Hessian) has a
@@ -770,7 +772,12 @@ def screen_regional_mutation_rate_features(
                 {
                     "context": context,
                     "feature": feature,
-                    "coef": model["coefs"][0] if "coefs" in model else None,
+                    # A fit that didn't converge stopped short of its estimate.
+                    "coef": (
+                        model["coefs"][0]
+                        if "coefs" in model and model["converged"]
+                        else None
+                    ),
                     "se": se,
                     "p_value": p_value,
                     "n": model["n"],
@@ -837,22 +844,22 @@ def tune_regional_mutation_rate_penalty(
     For each penalty, context, and fold, the context's model is fit on the rows
     outside the fold, as :func:`fit_regional_mutation_rate_models` fits it, and scored
     on the rows in it. Rows with a missing fold are only used for fitting. The rows
-    are collected to the driver in one pass. The penalty is a total for each
-    context's training rows (see :func:`fit_regional_mutation_rate_models`), so the
-    penalty chosen from these fits applies as is to the fit on all the rows. Fits
-    that don't converge are counted, with their penalties, in a warning and still
-    scored, and contexts and folds with no model are logged, saying when that is
-    because there are fewer than two folds, as when only one chromosome has features.
-    A context and fold whose fit raises
-    numpy's LinAlgError (a singular or non-finite Hessian) at any penalty is left out
-    at every penalty, with a warning, so each penalty is still scored on the same
-    contexts and folds. Feature values must be finite: a NaN or infinite value raises
-    an error.
+    are collected to the driver in one pass. The penalty is a total for each context's
+    training rows (see :func:`fit_regional_mutation_rate_models`), so the penalty chosen
+    from these fits applies as is to the fit on all the rows. Fits that don't converge
+    are counted, with their penalties, in a warning and still scored. Contexts and folds
+    with no model are logged, saying when that is because there are fewer than two
+    folds, as when only one chromosome has features, and so are contexts and folds with
+    no held-out rows, which aren't fit. A context and fold whose fit raises numpy's
+    LinAlgError (a singular or non-finite Hessian) at any penalty is left out at every
+    penalty, with a warning, so each penalty is still scored on the same contexts and
+    folds. Feature values must be finite: a NaN or infinite value raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
     :param penalties: Ridge penalties to try, on the summed log loss of each
-        context's training rows, each finite and at least 0. Repeats are tried once.
+        context's training rows, each finite and at least 0: a list, numpy array, or
+        other iterable. Repeats are tried once.
     :param max_iter: Maximum number of iterations of each fit, or None for the
         default of the fit used (see :func:`_fit_logistic`). Default is None.
     :param tol: Convergence tolerance of each fit, or None for the default of the fit
@@ -869,6 +876,9 @@ def tune_regional_mutation_rate_penalty(
         each penalty's loss is summed over the same contexts and folds. The Table is
         empty when no held-out rows could be scored.
     """
+    # A generator would be used up by the checks, and a numpy array has no truth
+    # value.
+    penalties = list(penalties)
     _check_penalties(penalties)
     _check_unpenalized_method(unpenalized_method)
     ht, context_features = _complete_training_rows(
@@ -878,7 +888,8 @@ def tune_regional_mutation_rate_penalty(
     folds = sorted({f for r in rows.values() for f in r.fold if f is not None})
     penalties = sorted({float(p) for p in penalties})
 
-    results, no_model, failed, not_converged, n_models = [], [], [], [], 0
+    results, no_model, no_test, failed, not_converged = [], [], [], [], []
+    n_models = 0
     for context in context_features:
         r = rows.get(context)
         for fold in folds:
@@ -889,6 +900,9 @@ def tune_regional_mutation_rate_penalty(
             # rows, so it is the same at every penalty.
             if r is None or _varying_features(r.label[train], r.x[train]) is None:
                 no_model.append((context, fold))
+                continue
+            if not test.any():
+                no_test.append((context, fold))
                 continue
             models = {
                 penalty: _fit_logistic(
@@ -911,17 +925,16 @@ def tune_regional_mutation_rate_penalty(
                 n_models += 1
                 if not model["converged"]:
                     not_converged.append(penalty)
-                if test.any():
-                    results.append(
-                        {
-                            "penalty": penalty,
-                            "context": context,
-                            "fold": fold,
-                            "n_test": int(test.sum()),
-                            "log_loss": _log_loss(model, r.label[test], r.x[test]),
-                            "converged": model["converged"],
-                        }
-                    )
+                results.append(
+                    {
+                        "penalty": penalty,
+                        "context": context,
+                        "fold": fold,
+                        "n_test": int(test.sum()),
+                        "log_loss": _log_loss(model, r.label[test], r.x[test]),
+                        "converged": model["converged"],
+                    }
+                )
     if not folds:
         logger.warning(
             "The training rows have no fold, so no rows are held out to score the"
@@ -940,6 +953,12 @@ def tune_regional_mutation_rate_penalty(
             " out: %s.",
             reason,
             ", ".join(f"{c} ({f})" for c, f in sorted(no_model)),
+        )
+    if no_test:
+        logger.warning(
+            "These contexts have no rows in these folds, so nothing is held out to"
+            " score them on, and they are left out: %s.",
+            ", ".join(f"{c} ({f})" for c, f in sorted(no_test)),
         )
     if failed:
         logger.warning(
@@ -995,6 +1014,10 @@ def choose_regional_mutation_rate_penalty(
     :func:`fit_regional_mutation_rate_models`), so the chosen penalty applies as is
     to the fit on all the rows.
 
+    Each penalty must have one row per context and fold, with a log loss: a repeated
+    row, e.g. from joining two tuning runs that share a penalty, or a missing log
+    loss raises an error, since it would add to or leave out of that penalty's sum.
+
     :param ht: Held-out log loss per penalty, with whether each fit converged
         (:func:`tune_regional_mutation_rate_penalty`).
     :param default_penalty: Penalty returned, with a warning, when ``ht`` is empty.
@@ -1008,6 +1031,8 @@ def choose_regional_mutation_rate_penalty(
                 scored=hl.agg.collect_as_set(
                     hl.struct(context=ht.context, fold=ht.fold, n_test=ht.n_test)
                 ),
+                n_rows=hl.agg.count(),
+                n_missing_loss=hl.agg.count_where(hl.is_missing(ht.log_loss)),
                 n_not_converged=hl.agg.count_where(~ht.converged),
             ),
         )
@@ -1020,6 +1045,23 @@ def choose_regional_mutation_rate_penalty(
         return default_penalty
 
     tried = sorted(rows)
+    # The scored set holds each (context, fold, n_test) once, so a repeated row
+    # would pass the comparison below while adding to its penalty's sum.
+    repeated = [
+        p
+        for p in tried
+        if rows[p].n_rows != len({(s.context, s.fold) for s in rows[p].scored})
+    ]
+    if repeated:
+        raise ValueError(
+            "These ridge penalties have more than one row for a context and fold,"
+            f" which would add to their summed loss: {repeated}."
+        )
+    # hl.agg.sum skips a missing value, so a missing log loss would leave its row
+    # out of the sum.
+    missing = [p for p in tried if rows[p].n_missing_loss]
+    if missing:
+        raise ValueError(f"These ridge penalties have a missing log loss: {missing}.")
     if any(rows[p].scored != rows[tried[0]].scored for p in tried):
         raise ValueError(
             "The ridge penalties weren't all scored on the same contexts, folds, and"

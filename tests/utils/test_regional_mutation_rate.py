@@ -1,6 +1,7 @@
 """Tests for the regional mutation rate utility module."""
 
 import logging
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 
 import hail as hl
@@ -20,7 +21,7 @@ from gnomad.utils.constraint import (
     screen_regional_mutation_rate_features,
     tune_regional_mutation_rate_penalty,
 )
-from gnomad.utils.constraint.regional_mutation_rate import logger
+from gnomad.utils.constraint.regional_mutation_rate import _wald_test, logger
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -174,6 +175,23 @@ def _predict(model: hl.Struct, x: np.ndarray) -> np.ndarray:
 def _log_loss(y: np.ndarray, p: np.ndarray) -> float:
     """Return the summed log loss of the labels under the predicted probabilities."""
     return float(-np.sum(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+
+def _raise_on_n_rows(monkeypatch: pytest.MonkeyPatch, n_rows: int) -> None:
+    """
+    Make statsmodels' ``fit_regularized`` raise LinAlgError on fits of ``n_rows`` rows.
+
+    statsmodels raises it on a singular or non-finite Hessian; the row count picks
+    which fit does.
+    """
+    original = sm.Logit.fit_regularized
+
+    def fit_regularized(self, *args, **kwargs):
+        if self.exog.shape[0] == n_rows:
+            raise np.linalg.LinAlgError("Singular matrix")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(sm.Logit, "fit_regularized", fit_regularized)
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list:
@@ -588,6 +606,27 @@ class TestFitRegionalMutationRateModels:
         )["AAA"]
         assert model.converged
 
+    def test_fit_that_raises_has_no_model(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a context whose fit raises LinAlgError gets no model, with a warning.
+
+        The error stopped every context's fit. As in Ruchit's refits, the context is
+        left without a model instead, so it gets a rate of 1.0.
+        """
+        rows = _training_rows() + _training_rows(n=1500, seed=1, context="ACG")
+        _raise_on_n_rows(monkeypatch, 1500)
+        with caplog.at_level(logging.WARNING):
+            models = _models(
+                fit_regional_mutation_rate_models(_prepared(rows, ["a", "b"]))
+            )
+        assert sorted(models) == ["AAA"]
+        assert any(
+            "raised LinAlgError" in m and "ACG (Singular matrix)" in m
+            for m in _warnings(caplog)
+        )
+
     @pytest.mark.parametrize("case", ["separated", "collinear"])
     def test_penalized_fit_has_a_minimum(self, case: str) -> None:
         """
@@ -910,6 +949,56 @@ class TestScreenRegionalMutationRateFeatures:
         ]
         assert c.converged
         assert c.p_value > 0.05
+
+    def test_fit_that_raises_has_no_p_value(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a screen fit that raises LinAlgError has no coef, se, or p-value.
+
+        The error stopped the whole screen. As in Gnocchi's screen, the feature gets
+        no p-value instead, so it is never selected, and the other fits go on.
+        """
+        rows = _training_rows()
+        for r in rows[:100]:
+            r["b"] = None
+        _raise_on_n_rows(monkeypatch, len(rows) - 100)
+        with caplog.at_level(logging.WARNING):
+            screen = self._screen(_prepared(rows, {"AAA": ["a", "b"]}))
+        b = screen[("AAA", "b")]
+        assert (b.coef, b.se, b.p_value, b.converged) == (None, None, None, False)
+        assert b.n == len(rows) - 100
+        assert screen[("AAA", "a")].p_value is not None
+        assert any(
+            "1 of 2 screen fits" in m and "raised LinAlgError" in m and "AAA|b" in m
+            for m in _warnings(caplog)
+        )
+
+    def test_wald_test_that_cant_be_computed(self) -> None:
+        """
+        Test that a standard error that raises or isn't finite gives no p-value.
+
+        A NaN p-value would be selected by a cutoff, since NaN > cutoff is False.
+        """
+
+        class _Raises:
+            pvalues = [0.1, 0.5]
+
+            @property
+            def bse(self) -> List[float]:
+                raise np.linalg.LinAlgError("Singular matrix")
+
+        assert _wald_test(_Raises()) == (None, None)
+        assert _wald_test(
+            SimpleNamespace(bse=[0.1, np.nan], pvalues=[0.1, np.nan])
+        ) == (
+            None,
+            None,
+        )
+        assert _wald_test(SimpleNamespace(bse=[0.1, 0.2], pvalues=[0.1, 0.3])) == (
+            0.2,
+            0.3,
+        )
 
     @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_max_iter_and_tol(
@@ -1237,6 +1326,33 @@ class TestTuneRegionalMutationRatePenalty:
         loss = {(r.penalty, r.fold): r.log_loss for r in ht.collect()}
         for fold in ["even", "odd"]:
             assert loss[(0.01, fold)] < loss[(1000.0, fold)]
+
+    def test_fit_that_raises_leaves_its_fold_out(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a context and fold whose fit raises is left out at every penalty.
+
+        The fit at penalty 0 raises LinAlgError. Leaving the context and fold out at
+        that penalty only would make choose_regional_mutation_rate_penalty reject the
+        tuning, since the penalties wouldn't be scored on the same contexts and folds.
+        """
+        rows = _training_rows()
+        for i, r in enumerate(rows):
+            r["fold"] = "odd" if i < 1200 else "even"
+        # The fit for the odd fold trains on the 800 even rows.
+        _raise_on_n_rows(monkeypatch, 800)
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(rows, {"AAA": ["a", "b"]}, fold=True), [0.0, 0.3]
+            )
+        scored = sorted((r.penalty, r.context, r.fold) for r in ht.collect())
+        assert scored == [(0.0, "AAA", "even"), (0.3, "AAA", "even")]
+        assert choose_regional_mutation_rate_penalty(ht, 0.3) in (0.0, 0.3)
+        assert any(
+            "raised LinAlgError" in m and "AAA (odd; 0.0: Singular matrix)" in m
+            for m in _warnings(caplog)
+        )
 
 
 class TestChooseRegionalMutationRatePenalty:

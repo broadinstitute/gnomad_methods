@@ -384,7 +384,9 @@ def _fit_logistic(
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, the number of rows with a fitted probability numerically 0 or
         1 (``n_saturated``), and statsmodels' results without a penalty
-        (``result``, else None); or None when the rows have one label or no feature
+        (``result``, else None); only ``keep``, ``n``, ``n_mutated``, and ``error``,
+        the message, when the fit raised numpy's LinAlgError (a singular or
+        non-finite Hessian); or None when the rows have one label or no feature
         varies.
     """
     keep = _varying_features(y, x)
@@ -400,36 +402,14 @@ def _fit_logistic(
     with warnings.catch_warnings():
         # Non-convergence is reported by the caller.
         warnings.simplefilter("ignore")
-        if penalty == 0 and unpenalized_method == "fit_regularized":
-            # Without max_iter or tol, statsmodels' own defaults, as Gnocchi used.
-            limits = {
-                **({"maxiter": max_iter} if max_iter is not None else {}),
-                **({"acc": tol} if tol is not None else {}),
-            }
-            result = sm.Logit(y, exog).fit_regularized(
-                method="l1", alpha=0.0, disp=False, **limits
+        try:
+            beta, converged, result = _solve_logistic(
+                y, z, exog, penalty, max_iter, tol, unpenalized_method
             )
-        elif penalty == 0:
-            result = sm.Logit(y, exog).fit(
-                method="newton",
-                maxiter=_MAX_ITER if max_iter is None else max_iter,
-                tol=_TOL if tol is None else tol,
-                disp=False,
-                warn_convergence=False,
-            )
-        else:
-            max_iter = _MAX_ITER if max_iter is None else max_iter
-            fit = LogisticRegression(
-                C=1.0 / (n * penalty),
-                tol=_TOL if tol is None else tol,
-                max_iter=max_iter,
-            ).fit(z, y)
-            beta = np.r_[fit.intercept_, fit.coef_[0]]
-            converged = bool(fit.n_iter_[0] < max_iter)
-            result = None
-        if result is not None:
-            beta = np.asarray(result.params)
-            converged = bool(result.mle_retvals["converged"])
+        except np.linalg.LinAlgError as error:
+            # A singular or non-finite Hessian. The callers leave the fit out, as
+            # Gnocchi's screen and Ruchit's refits did.
+            return {"keep": keep, "n": n, "n_mutated": n_mutated, "error": str(error)}
     p = _expit(beta[0] + z @ beta[1:])
 
     return {
@@ -446,6 +426,79 @@ def _fit_logistic(
         ),
         "result": result,
     }
+
+
+def _solve_logistic(
+    y: np.ndarray,
+    z: np.ndarray,
+    exog: np.ndarray,
+    penalty: float,
+    max_iter: Optional[int],
+    tol: Optional[float],
+    unpenalized_method: str,
+) -> Tuple[np.ndarray, bool, Any]:
+    """
+    Fit the coefficients of a logistic model with the fit :func:`_fit_logistic` picks.
+
+    :param y: 0/1 labels.
+    :param z: Standardized feature matrix.
+    :param exog: ``z`` with a leading column of ones.
+    :param penalty: Per-row ridge penalty, 0 for none.
+    :param max_iter: Maximum number of iterations, or None for the fit's default.
+    :param tol: Convergence tolerance, or None for the fit's default.
+    :param unpenalized_method: statsmodels fit without a penalty.
+    :return: The intercept and coefficients, whether the fit converged, and
+        statsmodels' results (None with a penalty).
+    """
+    if penalty == 0 and unpenalized_method == "fit_regularized":
+        # Without max_iter or tol, statsmodels' own defaults, as Gnocchi used.
+        limits = {
+            **({"maxiter": max_iter} if max_iter is not None else {}),
+            **({"acc": tol} if tol is not None else {}),
+        }
+        result = sm.Logit(y, exog).fit_regularized(
+            method="l1", alpha=0.0, disp=False, **limits
+        )
+    elif penalty == 0:
+        result = sm.Logit(y, exog).fit(
+            method="newton",
+            maxiter=_MAX_ITER if max_iter is None else max_iter,
+            tol=_TOL if tol is None else tol,
+            disp=False,
+            warn_convergence=False,
+        )
+    else:
+        max_iter = _MAX_ITER if max_iter is None else max_iter
+        fit = LogisticRegression(
+            C=1.0 / (len(y) * penalty),
+            tol=_TOL if tol is None else tol,
+            max_iter=max_iter,
+        ).fit(z, y)
+        return (
+            np.r_[fit.intercept_, fit.coef_[0]],
+            bool(fit.n_iter_[0] < max_iter),
+            None,
+        )
+
+    return np.asarray(result.params), bool(result.mle_retvals["converged"]), result
+
+
+def _wald_test(result: Any) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Get statsmodels' Wald standard error and p-value of a univariate fit's coefficient.
+
+    :param result: statsmodels' results of a fit with an intercept and one feature.
+    :return: The standard error and two-sided p-value of the feature's coefficient,
+        or None for both when the Hessian can't be inverted or they aren't finite.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            se, p_value = float(result.bse[1]), float(result.pvalues[1])
+        except np.linalg.LinAlgError:
+            return None, None
+
+    return (se, p_value) if np.isfinite(se) and np.isfinite(p_value) else (None, None)
 
 
 def _log_loss(model: Dict[str, Any], y: np.ndarray, x: np.ndarray) -> float:
@@ -503,10 +556,11 @@ def fit_regional_mutation_rate_models(
     warning about fitted probabilities numerically 0 or 1 can point to it; that
     warning is logged for unpenalized fits, as R's glm.fit warns, without changing
     ``converged``. ``"newton"`` may also not converge on collinear or nearly
-    collinear features, though its predictions are right. Contexts with no model,
-    features left out because they are constant, and fits that don't converge are
-    logged. Feature values must be finite and labels 0 or 1: anything else raises an
-    error.
+    collinear features, though its predictions are right. A fit that raises numpy's
+    LinAlgError (a singular or non-finite Hessian) leaves its context without a
+    model, as Ruchit's refits did. Contexts with no model, features left out because
+    they are constant, fits that raise, and fits that don't converge are logged.
+    Feature values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
@@ -529,7 +583,7 @@ def fit_regional_mutation_rate_models(
     _check_unpenalized_method(unpenalized_method)
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
     rows = _collect_context_rows(ht)
-    models = {}
+    models, failed = {}, []
     for context, features in context_features.items():
         r = rows.get(context)
         model = (
@@ -543,6 +597,9 @@ def fit_regional_mutation_rate_models(
             logger.info(
                 "No model for %s: no rows of one label, or no feature varies.", context
             )
+            continue
+        if "error" in model:
+            failed.append(f"{context} ({model['error']})")
             continue
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
@@ -566,6 +623,12 @@ def fit_regional_mutation_rate_models(
                 context,
                 model["n_saturated"],
             )
+    if failed:
+        logger.warning(
+            "The model fits of these contexts raised LinAlgError (a singular or"
+            " non-finite Hessian), so they have no model: %s.",
+            ", ".join(failed),
+        )
     logger.info("%d of %d contexts modeled.", len(models), len(context_features))
 
     return hl.Table.parallelize(
@@ -613,6 +676,10 @@ def screen_regional_mutation_rate_features(
     the p-value never selects it; these fits are counted in a warning. With
     ``"newton"`` that includes a feature that separates the labels; with
     ``"fit_regularized"`` such a fit usually converges, with a large standard error.
+    A fit that raises numpy's LinAlgError (a singular or non-finite Hessian) has a
+    missing ``coef`` too, as in Gnocchi's screen, and a fit whose standard error
+    can't be computed, or isn't finite, has a missing ``se`` and ``p_value``; both are
+    counted in a warning.
     A feature with a single value in a context's rows, or none, and a context with no
     rows or whose rows all have one label, have no row, and these are counted in a
     warning too. Feature values must be finite and labels 0 or 1, and no feature may
@@ -655,7 +722,7 @@ def screen_regional_mutation_rate_features(
         )
 
     rows = _collect_context_rows(ht)
-    results, no_fit, not_converged = [], [], []
+    results, no_fit, not_converged, failed = [], [], [], []
     for context, context_features in features.items():
         r = rows.get(context)
         for i, feature in enumerate(context_features):
@@ -678,22 +745,24 @@ def screen_regional_mutation_rate_features(
                 no_fit.append(pair)
                 continue
             se = p_value = None
-            if model["converged"]:
-                # statsmodels' Wald test of the coefficient.
-                se = float(model["result"].bse[1])
-                p_value = float(model["result"].pvalues[1])
+            if "error" in model:
+                failed.append(pair)
+            elif model["converged"]:
+                se, p_value = _wald_test(model["result"])
+                if se is None:
+                    failed.append(pair)
             else:
                 not_converged.append(pair)
             results.append(
                 {
                     "context": context,
                     "feature": feature,
-                    "coef": model["coefs"][0],
+                    "coef": model["coefs"][0] if "coefs" in model else None,
                     "se": se,
                     "p_value": p_value,
                     "n": model["n"],
                     "n_mutated": model["n_mutated"],
-                    "converged": model["converged"],
+                    "converged": model.get("converged", False),
                 }
             )
     n_pairs = sum(len(fs) for fs in features.values())
@@ -713,6 +782,15 @@ def screen_regional_mutation_rate_features(
             len(not_converged),
             len(results),
             ", ".join(sorted(not_converged)),
+        )
+    if failed:
+        logger.warning(
+            "%d of %d screen fits (one per context and feature) raised LinAlgError, or"
+            " gave no finite standard error (a singular or non-finite Hessian), so they"
+            " have no p-value: %s.",
+            len(failed),
+            len(results),
+            ", ".join(sorted(failed)),
         )
 
     return hl.Table.parallelize(
@@ -748,8 +826,10 @@ def tune_regional_mutation_rate_penalty(
     on the rows in it. Rows with a missing fold are only used for fitting. The rows
     are collected to the driver in one pass. Fits that don't converge are counted,
     with their penalties, in a warning and still scored, and contexts and folds with
-    no model are logged. Feature values must be finite: a NaN or infinite value
-    raises an error.
+    no model are logged. A context and fold whose fit raises numpy's LinAlgError (a
+    singular or non-finite Hessian) at any penalty is left out at every penalty, with
+    a warning, so each penalty is still scored on the same contexts and folds.
+    Feature values must be finite: a NaN or infinite value raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
@@ -780,7 +860,7 @@ def tune_regional_mutation_rate_penalty(
     folds = sorted({f for r in rows.values() for f in r.fold if f is not None})
     penalties = sorted({float(p) for p in penalties})
 
-    results, no_model, not_converged, n_models = [], [], [], 0
+    results, no_model, failed, not_converged, n_models = [], [], [], [], 0
     for context in context_features:
         r = rows.get(context)
         for fold in folds:
@@ -792,8 +872,8 @@ def tune_regional_mutation_rate_penalty(
             if r is None or _varying_features(r.label[train], r.x[train]) is None:
                 no_model.append((context, fold))
                 continue
-            for penalty in penalties:
-                model = _fit_logistic(
+            models = {
+                penalty: _fit_logistic(
                     r.label[train],
                     r.x[train],
                     penalty,
@@ -801,6 +881,15 @@ def tune_regional_mutation_rate_penalty(
                     tol,
                     unpenalized_method,
                 )
+                for penalty in penalties
+            }
+            # A fit that raised at one penalty leaves its context and fold out at
+            # every penalty, so each penalty is scored on the same ones.
+            errors = [f"{p}: {m['error']}" for p, m in models.items() if "error" in m]
+            if errors:
+                failed.append(f"{context} ({fold}; {'; '.join(errors)})")
+                continue
+            for penalty, model in models.items():
                 n_models += 1
                 if not model["converged"]:
                     not_converged.append(penalty)
@@ -820,6 +909,12 @@ def tune_regional_mutation_rate_penalty(
             "These contexts and folds have no tuning model, since their training rows"
             " have one label or no feature varies, and are left out: %s.",
             ", ".join(f"{c} ({f})" for c, f in sorted(no_model)),
+        )
+    if failed:
+        logger.warning(
+            "These contexts and folds have a tuning fit that raised LinAlgError (a"
+            " singular or non-finite Hessian), and are left out at every penalty: %s.",
+            ", ".join(failed),
         )
     if not_converged:
         logger.warning(

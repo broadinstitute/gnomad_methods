@@ -484,42 +484,39 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    @pytest.mark.parametrize(
-        "method",
-        [
-            "fit_regularized",
-            # Not strict: on macOS the fit converges.
-            pytest.param(
-                "newton",
-                marks=pytest.mark.xfail(
-                    raises=np.linalg.LinAlgError,
-                    strict=False,
-                    reason="statsmodels' Newton solves an exactly singular Hessian plus"
-                    " a ridge of 1e-10 with numpy.linalg.solve, which raises in CI"
-                    " on Linux.",
-                ),
-            ),
-        ],
-    )
-    def test_collinear_features(self, method: str) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_collinear_features(
+        self, caplog: pytest.LogCaptureFixture, method: str
+    ) -> None:
         """
         Test that exactly collinear features still fit, with the same predictions.
 
         ``c`` is a linear function of ``a``, so the Hessian is singular. With
-        ``newton``, statsmodels adds a ridge of 1e-10 to it. On these rows the fit
-        converged on macOS but raised LinAlgError in CI on Linux, and on 2,000 rows
-        like these 3 of 8 seeds didn't converge on macOS. The fit predicts what the
-        model without ``c`` does, to the precision of the method.
+        ``newton``, statsmodels adds a ridge of 1e-10 to it and solves with
+        ``numpy.linalg.solve``. On these rows that converged on macOS but raised
+        LinAlgError in CI on Linux, which leaves the context without a model, with a
+        warning; on 2,000 rows like these 3 of 8 seeds didn't converge on macOS. A fit
+        predicts what the model without ``c`` does, to the precision of the method.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
-        model, without_c = [
-            _models(
+        with caplog.at_level(logging.WARNING):
+            collinear = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": features}), unpenalized_method=method
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}),
+                    unpenalized_method=method,
                 )
-            )["AAA"]
-            for features in [["a", "b", "c"], ["a", "b"]]
-        ]
+            )
+        if method == "newton" and "AAA" not in collinear:
+            assert any(
+                "raised LinAlgError" in m and "AAA" in m for m in _warnings(caplog)
+            )
+            return
+        model = collinear["AAA"]
+        without_c = _models(
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b"]}), unpenalized_method=method
+            )
+        )["AAA"]
         _, x = _arrays(rows, ["a", "b", "c"])
         assert model.converged
         assert list(_predict(model, x)) == pytest.approx(

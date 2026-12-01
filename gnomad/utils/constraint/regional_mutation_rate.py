@@ -363,8 +363,9 @@ def _fit_logistic(
       overshoot to a singular Hessian, which raises numpy's LinAlgError, and
       statsmodels adds only an absolute ridge of 1e-10 to the Hessian, so nearly
       collinear features can keep it from converging. On exactly collinear features
-      it converges or raises LinAlgError depending on rounding in the platform's
-      linear algebra library: it converged on macOS and raised in CI on Linux.
+      it converges or raises LinAlgError, so the fit is left out, depending on
+      rounding in the platform's linear algebra library: it converged on macOS and
+      raised in CI on Linux.
 
     With a penalty the fit is scikit-learn's L-BFGS on mean log loss + ``penalty`` / 2
     * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is

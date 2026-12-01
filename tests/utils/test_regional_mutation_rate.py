@@ -1271,12 +1271,24 @@ class TestTuneRegionalMutationRatePenalty:
         )
 
     @pytest.mark.parametrize("fold", ["even", None])
-    def test_one_fold(self, fold: Optional[str]) -> None:
-        """Test that nothing is scored when every row is in one fold, or in none."""
+    def test_one_fold(
+        self, caplog: pytest.LogCaptureFixture, fold: Optional[str]
+    ) -> None:
+        """
+        Test that nothing is scored when every row is in one fold, or in none.
+
+        The warning says why. With one fold it blamed the training rows for having
+        one label or no varying feature, though there were no training rows;
+        gnomad-constraint's ``--test`` run, with features on chr20 only, hits this.
+        """
         rows = [{**r, "fold": fold} for r in _training_rows()]
-        ht = tune_regional_mutation_rate_penalty(
-            _prepared(rows, {"AAA": ["a", "b"]}, fold=True), [0.01, 1000.0]
-        )
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(rows, {"AAA": ["a", "b"]}, fold=True), [0.01, 1000.0]
+            )
+        expected = "there is only one fold (even)" if fold else "have no fold"
+        assert any(expected in m for m in _warnings(caplog))
+        assert not any("one label or no feature varies" in m for m in _warnings(caplog))
         assert ht.count() == 0
         assert list(ht.row) == [
             "penalty",
@@ -1327,6 +1339,25 @@ class TestTuneRegionalMutationRatePenalty:
         for fold in ["even", "odd"]:
             assert loss[(0.01, fold)] < loss[(1000.0, fold)]
 
+    def test_choose_skips_separated_unpenalized_fits(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a penalty whose tuning fits didn't converge isn't chosen.
+
+        On these rows the unpenalized fits don't converge, since ``c`` separates the
+        labels in part, but they have the lower held-out loss, so
+        choose_regional_mutation_rate_penalty, which ignored ``converged``, chose 0.
+        """
+        ht = tune_regional_mutation_rate_penalty(
+            _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}, fold=True),
+            [0.0, 0.3],
+        )
+        assert not any(r.converged for r in ht.collect() if r.penalty == 0.0)
+        with caplog.at_level(logging.WARNING):
+            assert choose_regional_mutation_rate_penalty(ht, 1.0) == 0.3
+        assert any("they aren't chosen" in m for m in _warnings(caplog))
+
 
 class TestChooseRegionalMutationRatePenalty:
     """Test the choose_regional_mutation_rate_penalty function."""
@@ -1354,12 +1385,23 @@ class TestChooseRegionalMutationRatePenalty:
         penalties: Optional[List[float]] = None,
         rows: Optional[List[tuple]] = None,
     ) -> hl.Table:
-        """Return a tuning Table with the rows (default ``ROWS``) of the penalties."""
+        """
+        Return a tuning Table with the rows (default ``ROWS``) of the penalties.
+
+        A row's optional fifth value is whether its fit converged, True by default.
+        """
         return hl.Table.parallelize(
             [
-                {"penalty": p, "context": c, "fold": f, "n_test": 10, "log_loss": l}
-                for p, c, f, l in (cls.ROWS if rows is None else rows)
-                if penalties is None or p in penalties
+                {
+                    "penalty": row[0],
+                    "context": row[1],
+                    "fold": row[2],
+                    "n_test": 10,
+                    "log_loss": row[3],
+                    "converged": row[4] if len(row) > 4 else True,
+                }
+                for row in (cls.ROWS if rows is None else rows)
+                if penalties is None or row[0] in penalties
             ],
             hl.tstruct(
                 penalty=hl.tfloat64,
@@ -1367,6 +1409,7 @@ class TestChooseRegionalMutationRatePenalty:
                 fold=hl.tstr,
                 n_test=hl.tint64,
                 log_loss=hl.tfloat64,
+                converged=hl.tbool,
             ),
             key=["penalty", "context", "fold"],
         )
@@ -1387,7 +1430,7 @@ class TestChooseRegionalMutationRatePenalty:
                 choose_regional_mutation_rate_penalty(self._tuning_ht(penalties), 1.0)
                 == 0.3
             )
-        assert any("at the end of those tried" in m for m in _warnings(caplog))
+        assert any("at the end of those compared" in m for m in _warnings(caplog))
 
     def test_lower_end_of_0_does_not_warn(
         self, caplog: pytest.LogCaptureFixture
@@ -1444,6 +1487,56 @@ class TestChooseRegionalMutationRatePenalty:
                 == 0.3
             )
         assert not _warnings(caplog)
+
+    def test_penalty_with_a_non_converged_fit_is_not_chosen(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a penalty with a tuning fit that didn't converge isn't chosen.
+
+        0.3 has the lowest summed loss, but one of its fits didn't converge, so the
+        smaller of the tied 0.1 and 1.0 is chosen.
+        """
+        rows = [(*r, not (r[0] == 0.3 and r[1] == "ACG")) for r in self.ROWS]
+        with caplog.at_level(logging.WARNING):
+            assert (
+                choose_regional_mutation_rate_penalty(self._tuning_ht(rows=rows), 1.0)
+                == 0.1
+            )
+        assert any(
+            "{0.3: 1}" in m and "they aren't chosen" in m for m in _warnings(caplog)
+        )
+
+    def test_every_penalty_with_a_non_converged_fit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test that when every penalty has a fit that didn't converge, all compete."""
+        rows = [(*r, r[1] != "ACG") for r in self.ROWS]
+        with caplog.at_level(logging.WARNING):
+            assert (
+                choose_regional_mutation_rate_penalty(self._tuning_ht(rows=rows), 1.0)
+                == 0.3
+            )
+        assert any(
+            "every penalty has one, so they are all compared" in m
+            for m in _warnings(caplog)
+        )
+
+    def test_skipped_penalty_with_a_non_finite_loss(self) -> None:
+        """
+        Test that a skipped penalty's non-finite loss doesn't raise.
+
+        A fit that didn't converge can predict a held-out row's label with
+        probability 0, so its loss is infinite.
+        """
+        rows = [
+            (p, c, f, float("inf") if p == 0.1 else l, p != 0.1)
+            for p, c, f, l in self.ROWS
+        ]
+        assert (
+            choose_regional_mutation_rate_penalty(self._tuning_ht(rows=rows), 1.0)
+            == 0.3
+        )
 
     def test_empty(self, caplog: pytest.LogCaptureFixture) -> None:
         """Test that the default penalty is returned, with a warning, when empty."""

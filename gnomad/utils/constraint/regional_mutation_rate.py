@@ -14,8 +14,12 @@ set of sites is 1 in each context.
 The training rows are collected to the driver in one pass, and each context's model
 is fit there: without a penalty by statsmodels, by default with the call Gnocchi made
 (``Logit.fit_regularized(method="l1", alpha=0)``), and with a ridge penalty by
-scikit-learn's L-BFGS. The objective is the mean log loss, plus an
-optional ridge penalty on the coefficients. The penalty can be chosen by the
+scikit-learn's L-BFGS. The objective is the log loss summed over the context's
+rows, plus an optional ridge penalty on the coefficients. The penalty is a total
+for the context, not per row: it is the precision of a Gaussian prior on the
+coefficients of the standardized features, so the same penalty shrinks a context
+with fewer rows more, and a penalty chosen on part of the rows applies as is to a
+fit on all of them. The penalty can be chosen by the
 held-out log loss of models fit on all but one fold of the training rows
 (:func:`tune_regional_mutation_rate_penalty` and
 :func:`choose_regional_mutation_rate_penalty`). Alternatively, as in Gnocchi, each
@@ -367,14 +371,14 @@ def _fit_logistic(
       rounding in the platform's linear algebra library: it converged on macOS and
       raised in CI on Linux.
 
-    With a penalty the fit is scikit-learn's L-BFGS on mean log loss + ``penalty`` / 2
-    * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is
-    ``1 / (n * penalty)``); ``tol`` (default 1e-8) is its gradient tolerance and
+    With a penalty the fit is scikit-learn's L-BFGS on summed log loss + ``penalty`` /
+    2 * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is
+    ``1 / penalty``); ``tol`` (default 1e-8) is its gradient tolerance and
     ``max_iter`` (default 50) its iteration limit.
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :param penalty: Per-row ridge penalty, 0 for none.
+    :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
     :param max_iter: Maximum number of iterations, or None for the default of the
         fit used. Default is None.
     :param tol: Convergence tolerance, or None for the default of the fit used.
@@ -444,7 +448,7 @@ def _solve_logistic(
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
     :param exog: ``z`` with a leading column of ones.
-    :param penalty: Per-row ridge penalty, 0 for none.
+    :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
     :param max_iter: Maximum number of iterations, or None for the fit's default.
     :param tol: Convergence tolerance, or None for the fit's default.
     :param unpenalized_method: statsmodels fit without a penalty.
@@ -471,7 +475,7 @@ def _solve_logistic(
     else:
         max_iter = _MAX_ITER if max_iter is None else max_iter
         fit = LogisticRegression(
-            C=1.0 / (len(y) * penalty),
+            C=1.0 / penalty,
             tol=_TOL if tol is None else tol,
             max_iter=max_iter,
         ).fit(z, y)
@@ -521,7 +525,7 @@ def _check_penalties(penalties: List[float]) -> None:
     """
     Check that ridge penalties were given and that each is finite and at least 0.
 
-    :param penalties: Per-row ridge penalties.
+    :param penalties: Ridge penalties.
     :return: None.
     """
     if not penalties:
@@ -544,9 +548,17 @@ def fit_regional_mutation_rate_models(
     For each context, rows missing the label or any of its features are dropped, and
     features with a single value in the remaining rows are left out, since they carry
     no information and can't be standardized. The features are standardized with
-    their mean and standard deviation (ddof=0), and the fit minimizes mean log loss +
-    ``ridge_penalty`` / 2 * sum(coef ** 2), with the intercept unpenalized. A site's
-    linear predictor is ``intercept + sum(coefs * (x - mean) / sd)``.
+    their mean and standard deviation (ddof=0), and the fit minimizes the summed log
+    loss of the context's rows + ``ridge_penalty`` / 2 * sum(coef ** 2), with the
+    intercept unpenalized. A site's linear predictor is
+    ``intercept + sum(coefs * (x - mean) / sd)``.
+
+    The penalty is a total for each context, not per row: it is the precision of a
+    Gaussian prior on the coefficients of the standardized features. Every context
+    gets the same prior, so a context with fewer rows is shrunk more, and a penalty
+    chosen by :func:`tune_regional_mutation_rate_penalty` from fits on part of the
+    rows applies as is to a fit on all of them. A per-row penalty would shrink a fit
+    on all the rows about twice as much as the two-fold tuning fits it was chosen on.
 
     The rows are collected to the driver in one pass and each context is fit there
     (:func:`_fit_logistic`): without a penalty by statsmodels, by default with
@@ -565,8 +577,8 @@ def fit_regional_mutation_rate_models(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param ridge_penalty: Per-row ridge penalty, finite and at least 0. Default is
-        0.0, no penalty.
+    :param ridge_penalty: Ridge penalty on the summed log loss of each context's rows,
+        finite and at least 0. Default is 0.0, no penalty.
     :param max_iter: Maximum number of iterations of each fit, or None for the
         default of the fit used (see :func:`_fit_logistic`). Default is None.
     :param tol: Convergence tolerance of each fit, or None for the default of the fit
@@ -825,10 +837,13 @@ def tune_regional_mutation_rate_penalty(
     For each penalty, context, and fold, the context's model is fit on the rows
     outside the fold, as :func:`fit_regional_mutation_rate_models` fits it, and scored
     on the rows in it. Rows with a missing fold are only used for fitting. The rows
-    are collected to the driver in one pass. Fits that don't converge are counted,
-    with their penalties, in a warning and still scored, and contexts and folds with
-    no model are logged, saying when that is because there are fewer than two folds,
-    as when only one chromosome has features. A context and fold whose fit raises
+    are collected to the driver in one pass. The penalty is a total for each
+    context's training rows (see :func:`fit_regional_mutation_rate_models`), so the
+    penalty chosen from these fits applies as is to the fit on all the rows. Fits
+    that don't converge are counted, with their penalties, in a warning and still
+    scored, and contexts and folds with no model are logged, saying when that is
+    because there are fewer than two folds, as when only one chromosome has features.
+    A context and fold whose fit raises
     numpy's LinAlgError (a singular or non-finite Hessian) at any penalty is left out
     at every penalty, with a warning, so each penalty is still scored on the same
     contexts and folds. Feature values must be finite: a NaN or infinite value raises
@@ -836,8 +851,8 @@ def tune_regional_mutation_rate_penalty(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
-    :param penalties: Per-row ridge penalties to try, each finite and at least 0.
-        Repeats are tried once.
+    :param penalties: Ridge penalties to try, on the summed log loss of each
+        context's training rows, each finite and at least 0. Repeats are tried once.
     :param max_iter: Maximum number of iterations of each fit, or None for the
         default of the fit used (see :func:`_fit_logistic`). Default is None.
     :param tol: Convergence tolerance of each fit, or None for the default of the fit
@@ -976,14 +991,14 @@ def choose_regional_mutation_rate_penalty(
     penalty of 0).
 
     Each tuning fit is on the rows outside its fold, about half of them with two
-    folds, and the chosen penalty is returned as is. Since it is per row, it shrinks
-    a fit on all the rows about as much as the tuning fits, but the best penalty for
-    more rows is usually somewhat smaller.
+    folds. The penalty is a total for each context's training rows (see
+    :func:`fit_regional_mutation_rate_models`), so the chosen penalty applies as is
+    to the fit on all the rows.
 
     :param ht: Held-out log loss per penalty, with whether each fit converged
         (:func:`tune_regional_mutation_rate_penalty`).
     :param default_penalty: Penalty returned, with a warning, when ``ht`` is empty.
-    :return: Chosen per-row ridge penalty.
+    :return: Chosen ridge penalty, on the summed log loss of each context's rows.
     """
     rows = ht.aggregate(
         hl.agg.group_by(

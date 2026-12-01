@@ -114,8 +114,8 @@ def _rounding_rows() -> List[Dict]:
 
     The features have an sd of 2.5 on the log scale, so a few standardized values are
     far out. The log loss of these rows has a minimum, but at it 4 rows' fitted
-    probabilities round to 0. At a penalty of 0.01, full Newton steps from the start
-    overshoot on these rows and don't converge.
+    probabilities round to 0. At a penalty of 0.5 (0.01 per row), full Newton steps
+    from the start overshoot on these rows and don't converge.
     """
     rng = np.random.default_rng(23)
     x = np.exp(2.5 * rng.normal(size=(50, 3)))
@@ -292,27 +292,32 @@ class TestFitRegionalMutationRateModels:
     def _gradient(
         rows: List[Dict], model: hl.Struct, penalty: float = 0.0
     ) -> np.ndarray:
-        """Return the gradient of the penalized mean log loss at a model, with numpy."""
+        """
+        Return the gradient of the penalized summed log loss at a model, with numpy.
+
+        It is divided by the number of rows, so it is on the scale of the mean log
+        loss that the fits' tolerances apply to.
+        """
         y, x = _arrays(rows, model.features)
         z = (x - np.array(model.mean)) / np.array(model.sd)
         residual = _predict(model, x) - y
         coefs = np.array(model.coefs)
-        return np.r_[residual.mean(), z.T @ residual / len(y) + penalty * coefs]
+        return np.r_[residual.sum(), z.T @ residual + penalty * coefs] / len(y)
 
     @pytest.mark.parametrize(
         "penalty, method",
-        [(None, "fit_regularized"), (None, "newton"), (0.01, None), (0.3, None)],
+        [(None, "fit_regularized"), (None, "newton"), (20.0, None), (600.0, None)],
     )
     def test_minimizes_the_penalized_log_loss(
         self, penalty: Optional[float], method: Optional[str]
     ) -> None:
         """
-        Test that the fit minimizes mean log loss + penalty / 2 * sum(coef ** 2).
+        Test that the fit minimizes summed log loss + penalty / 2 * sum(coef ** 2).
 
         The gradient of that objective, with the intercept unpenalized and the
         features standardized with the stored ``mean`` and ``sd`` (ddof=0), is 0 at
-        the fit, to the precision of the method (:data:`GRADIENT_TOL`). With no
-        penalty given, there is none. The models Table records the penalty.
+        the fit, to the precision of the method (:data:`GRADIENT_TOL`), on the scale
+        of the mean log loss. With no penalty given, there is none. The models Table records the penalty.
         scikit-learn's L-BFGS, which fits with a penalty, stops at a gradient of about
         1e-9, so the penalized fits are checked to 1e-8.
         """
@@ -396,19 +401,17 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a penalized fit reaches the minimum where full Newton steps don't.
 
-        Full Newton steps overshoot on these rows at a penalty of 0.01 and don't
+        Full Newton steps overshoot on these rows at a penalty of 0.5 and don't
         converge; scikit-learn's L-BFGS searches along each step.
         """
         rows = _rounding_rows()
         model = _models(
             fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), 0.01
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), 0.5
             )
         )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model, 0.01) == pytest.approx(
-            [0, 0, 0, 0], abs=1e-8
-        )
+        assert self._gradient(rows, model, 0.5) == pytest.approx([0, 0, 0, 0], abs=1e-8)
 
     def test_penalized_fit_can_round_probabilities(
         self, caplog: pytest.LogCaptureFixture
@@ -416,7 +419,7 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a penalized fit isn't logged for fitted probabilities of 0 or 1.
 
-        At a penalty of 1e-5 a fitted probability of these rows still rounds to 0 at
+        At a penalty of 5e-4 a fitted probability of these rows still rounds to 0 at
         the minimum. The penalty gives the objective a minimum, so unlike an
         unpenalized fit, the rounding can't mean the features separate the labels.
         """
@@ -424,11 +427,11 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]}), 1e-5
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), 5e-4
                 )
             )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model, 1e-5) == pytest.approx(
+        assert self._gradient(rows, model, 5e-4) == pytest.approx(
             [0, 0, 0, 0], abs=1e-8
         )
         assert not any("fitted probability" in m for m in _warnings(caplog))
@@ -639,11 +642,13 @@ class TestFitRegionalMutationRateModels:
         )
         model = _models(
             fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), 0.3
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), 600.0
             )
         )["AAA"]
         assert model.converged
-        assert self._gradient(rows, model, 0.3) == pytest.approx([0, 0, 0, 0], abs=1e-8)
+        assert self._gradient(rows, model, 600.0) == pytest.approx(
+            [0, 0, 0, 0], abs=1e-8
+        )
 
     @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_rounded_probabilities_are_logged(
@@ -1330,11 +1335,11 @@ class TestTuneRegionalMutationRatePenalty:
         """Test that a penalty that flattens a real effect has a higher held-out loss."""
         ht = tune_regional_mutation_rate_penalty(
             _prepared(_training_rows(seed=2), {"AAA": ["a", "b"]}, fold=True),
-            [0.01, 1000.0],
+            [0.01, 1e6],
         )
         loss = {(r.penalty, r.fold): r.log_loss for r in ht.collect()}
         for fold in ["even", "odd"]:
-            assert loss[(0.01, fold)] < loss[(1000.0, fold)]
+            assert loss[(0.01, fold)] < loss[(1e6, fold)]
 
     def test_fit_that_raises_leaves_its_fold_out(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -1373,12 +1378,12 @@ class TestTuneRegionalMutationRatePenalty:
         On these rows the unpenalized fits have no minimum, since ``c`` separates the
         labels in part, but they have the lower held-out loss, so
         choose_regional_mutation_rate_penalty, which ignored ``converged``, chose 0.
-        With ``newton`` those fits don't converge, so 0.3 is chosen. Gnocchi's
+        With ``newton`` those fits don't converge, so 300 is chosen. Gnocchi's
         ``fit_regularized`` reports them as converged, so 0 is still chosen.
         """
         ht = tune_regional_mutation_rate_penalty(
             _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}, fold=True),
-            [0.0, 0.3],
+            [0.0, 300.0],
             unpenalized_method=method,
         )
         converged_at_0 = [r.converged for r in ht.collect() if r.penalty == 0.0]
@@ -1386,7 +1391,7 @@ class TestTuneRegionalMutationRatePenalty:
             chosen = choose_regional_mutation_rate_penalty(ht, 1.0)
         if method == "newton":
             assert not any(converged_at_0)
-            assert chosen == 0.3
+            assert chosen == 300.0
             assert any("they aren't chosen" in m for m in _warnings(caplog))
         else:
             assert all(converged_at_0)

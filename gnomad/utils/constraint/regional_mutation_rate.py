@@ -1053,16 +1053,22 @@ def choose_regional_mutation_rate_penalty(
     every context; on a tie, the smaller penalty is chosen. Every penalty must have
     been scored on the same contexts, folds, and numbers of held-out rows, as
     :func:`tune_regional_mutation_rate_penalty` does, so the summed loss ranks the
-    penalties as the mean loss per held-out row does. A warning is logged when the
-    chosen penalty is at either end of those tried, since the best one may then lie
-    outside them (except below a penalty of 0).
+    penalties as the mean loss per held-out row does.
+
+    A penalty with a tuning fit that didn't converge isn't chosen, with a warning:
+    that fit was scored wherever its steps stopped, and the final fit at that penalty
+    would likely not converge either, so :func:`regional_mutation_rate_expr` would
+    skip its model by default. If every penalty has one, they are all compared, with
+    a warning. A warning is also logged when the chosen penalty is at either end of
+    those compared, since the best one may then lie outside them (except below a
+    penalty of 0).
 
     Each tuning fit is on the rows outside its fold, about half of them with two
     folds, and the chosen penalty is returned as is. Since it is per row, it shrinks
     a fit on all the rows about as much as the tuning fits, but the best penalty for
     more rows is usually somewhat smaller.
 
-    :param ht: Held-out log loss per penalty
+    :param ht: Held-out log loss per penalty, with whether each fit converged
         (:func:`tune_regional_mutation_rate_penalty`).
     :param default_penalty: Penalty returned, with a warning, when ``ht`` is empty.
     :return: Chosen per-row ridge penalty.
@@ -1075,6 +1081,7 @@ def choose_regional_mutation_rate_penalty(
                 scored=hl.agg.collect_as_set(
                     hl.struct(context=ht.context, fold=ht.fold, n_test=ht.n_test)
                 ),
+                n_not_converged=hl.agg.count_where(~ht.converged),
             ),
         )
     )
@@ -1091,18 +1098,36 @@ def choose_regional_mutation_rate_penalty(
             "The ridge penalties weren't all scored on the same contexts, folds, and"
             " numbers of held-out rows, so their summed losses can't be compared."
         )
-    loss = {p: rows[p].log_loss for p in tried}
-    not_finite = [p for p in tried if not np.isfinite(loss[p])]
+    # A fit that didn't converge was scored wherever its steps stopped.
+    not_converged = {
+        p: rows[p].n_not_converged for p in tried if rows[p].n_not_converged
+    }
+    compared = [p for p in tried if p not in not_converged] or tried
+    if not_converged:
+        logger.warning(
+            "These ridge penalties have tuning fits that didn't converge (penalty:"
+            " number of fits): %s; %s.",
+            not_converged,
+            (
+                "they aren't chosen"
+                if len(compared) < len(tried)
+                else "every penalty has one, so they are all compared"
+            ),
+        )
+    # A skipped penalty's loss may not be finite, e.g. from a fitted probability of
+    # 0 or 1, so only the penalties compared are checked.
+    loss = {p: rows[p].log_loss for p in compared}
+    not_finite = [p for p in compared if not np.isfinite(loss[p])]
     if not_finite:
         raise ValueError(f"The held-out log loss isn't finite at {not_finite}.")
     # min keeps the first of tied penalties, so the smallest.
-    penalty = min(tried, key=lambda p: loss[p])
+    penalty = min(compared, key=lambda p: loss[p])
     # Nothing lies below a penalty of 0.
-    if len(tried) > 1 and (penalty == tried[-1] or 0 < penalty == tried[0]):
+    if len(compared) > 1 and (penalty == compared[-1] or 0 < penalty == compared[0]):
         logger.warning(
-            "The chosen ridge penalty %s is at the end of those tried (%s).",
+            "The chosen ridge penalty %s is at the end of those compared (%s).",
             penalty,
-            tried,
+            compared,
         )
 
     return penalty

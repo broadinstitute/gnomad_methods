@@ -1271,12 +1271,24 @@ class TestTuneRegionalMutationRatePenalty:
         )
 
     @pytest.mark.parametrize("fold", ["even", None])
-    def test_one_fold(self, fold: Optional[str]) -> None:
-        """Test that nothing is scored when every row is in one fold, or in none."""
+    def test_one_fold(
+        self, caplog: pytest.LogCaptureFixture, fold: Optional[str]
+    ) -> None:
+        """
+        Test that nothing is scored when every row is in one fold, or in none.
+
+        The warning says why. With one fold it blamed the training rows for having
+        one label or no varying feature, though there were no training rows;
+        gnomad-constraint's ``--test`` run, with features on chr20 only, hits this.
+        """
         rows = [{**r, "fold": fold} for r in _training_rows()]
-        ht = tune_regional_mutation_rate_penalty(
-            _prepared(rows, {"AAA": ["a", "b"]}, fold=True), [0.01, 1000.0]
-        )
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(rows, {"AAA": ["a", "b"]}, fold=True), [0.01, 1000.0]
+            )
+        expected = "there is only one fold (even)" if fold else "have no fold"
+        assert any(expected in m for m in _warnings(caplog))
+        assert not any("one label or no feature varies" in m for m in _warnings(caplog))
         assert ht.count() == 0
         assert list(ht.row) == [
             "penalty",

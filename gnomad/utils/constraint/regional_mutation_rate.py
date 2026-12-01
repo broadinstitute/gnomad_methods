@@ -952,8 +952,9 @@ def tune_regional_mutation_rate_penalty(
     made together, with one pass over every fit's rows per Newton step, so ``ht``
     should be read from disk or checkpointed. Fits that don't converge are counted,
     with their penalties, in a warning and still scored, and contexts and folds with
-    no model are logged. Feature values must be finite: a NaN or infinite value
-    raises an error.
+    no model are logged, saying when that is because there are fewer than two folds,
+    as when only one chromosome has features. Feature values must be finite: a NaN
+    or infinite value raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
@@ -1003,10 +1004,23 @@ def tune_regional_mutation_rate_penalty(
         {(group.context, group.fold) for group in groups.values()}
         - {(groups[g].context, groups[g].fold) for g in models}
     )
-    if no_model:
+    if not folds:
         logger.warning(
-            "These contexts and folds have no tuning model, since their training rows"
-            " have one label or no feature varies, and are left out: %s.",
+            "The training rows have no fold, so no rows are held out to score the"
+            " penalties on."
+        )
+    if no_model:
+        # With one fold, a fit trains only on rows with a missing fold, if any.
+        reason = (
+            f"there is only one fold ({folds[0]}), so their fits train only on rows"
+            " with a missing fold"
+            if len(folds) == 1
+            else "their training rows have one label or no feature varies"
+        )
+        logger.warning(
+            "These contexts and folds have no tuning model, since %s, and are left"
+            " out: %s.",
+            reason,
             ", ".join(f"{c} ({f})" for c, f in no_model),
         )
     not_converged = [g for g, m in models.items() if not m["converged"]]

@@ -36,12 +36,13 @@ ROW_TYPE = hl.tstruct(
 """Row type of the test training Tables."""
 
 
-GRADIENT_TOL = 1e-8
+GRADIENT_TOL = 1e-12
 """
-How close to 0 the gradient of the mean log loss is at a fit.
+How close to 0 the gradient of the mean log loss must be at a fit.
 
 scikit-learn's Newton solver stops when its largest component is at most ``tol``,
-1e-8 by default.
+so the tests that check the gradient fit with this ``tol``, tighter than the
+default of 1e-8: a fit that stops a step early then fails them.
 """
 
 
@@ -278,7 +279,9 @@ class TestFitRegionalMutationRateModels:
         """
         rows = _training_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b"]}), tol=GRADIENT_TOL
+            )
         )["AAA"]
         assert self._gradient(rows, model) == pytest.approx([0, 0, 0], abs=GRADIENT_TOL)
         _, x = _arrays(rows, ["a", "b"])
@@ -323,7 +326,9 @@ class TestFitRegionalMutationRateModels:
         """
         rows = _heavy_tailed_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), tol=GRADIENT_TOL
+            )
         )["AAA"]
         assert model.converged
         assert self._gradient(rows, model) == pytest.approx(
@@ -428,11 +433,11 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a fit whose features separate the labels is flagged and not applied.
 
-        The log loss of these rows has no minimum. With ``c`` separating the labels
-        in part, scikit-learn's Newton solver stops without a warning and no fitted
-        probability rounds to 0 or 1, so only the linear program finds the
-        separation; on the completely separated rows scikit-learn also warns. The
-        warning says the features separate the labels either way. The model is marked
+        The log loss of these rows has no minimum, but scikit-learn doesn't report
+        either fit as failed: with ``c`` separating the labels in part, its Newton
+        solver stops without a warning, and on the completely separated rows it only
+        announces a fallback to L-BFGS. So only the linear program finds the
+        separation, and the warning says the features separate the labels. The model is marked
         not converged, so its context gets a rate of 1.0 when the rates are applied.
         """
         if separation == "partial":
@@ -502,7 +507,7 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), tol=GRADIENT_TOL
                 )
             )["AAA"]
         assert model.converged

@@ -248,7 +248,7 @@ def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
 
     :param ht: Training rows with ``label``, ``context``, and ``x``, all defined.
     :return: Dictionary of context to a struct with ``label`` (float array) and ``x``
-        (float matrix, NaN for a missing value).
+        (float matrix).
     """
     rows = ht.aggregate(
         hl.agg.group_by(ht.context, hl.agg.collect(hl.tuple([ht.label, ht.x])))
@@ -259,7 +259,6 @@ def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
         n = len(context_rows)
         contexts[context] = hl.Struct(
             label=np.array(columns[0], dtype=float),
-            # None becomes NaN.
             x=np.array(columns[1], dtype=float).reshape(n, -1),
         )
 
@@ -281,7 +280,7 @@ def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
     return keep if keep and 0 < n_mutated < len(y) else None
 
 
-def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
+def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[List[int]]:
     """
     Check whether the features separate the labels, even in part.
 
@@ -293,12 +292,16 @@ def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
     the summed margins ``s * (exog @ beta)``, with ``s`` 1 on mutated rows and -1 on
     background rows, keeping every margin at least 0 and each coefficient in [-1, 1].
     ``beta = 0`` gives 0, so the labels are separated when some margin is above
-    :data:`_SEPARATION_MARGIN`.
+    :data:`_SEPARATION_MARGIN`. The features with a nonzero coefficient in the
+    separating ``beta`` found are returned, to show which features separate the
+    labels; at least one has one, since the intercept alone can't separate both
+    labels.
 
-    :param y: 0/1 labels.
+    :param y: 0/1 labels, both present.
     :param exog: Standardized feature matrix with a leading column of ones.
-    :return: Whether the features separate the labels, or None if the linear
-        program wasn't solved.
+    :return: Positions (in ``exog`` after the intercept) of the features in the
+        separating direction found, empty if the features don't separate the labels,
+        or None if the linear program wasn't solved.
     """
     a = np.where(y == 1, 1.0, -1.0)[:, None] * exog
     result = scipy.optimize.linprog(
@@ -310,8 +313,11 @@ def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
     )
     if result.status != 0:
         return None
+    if (a @ result.x).max() <= _SEPARATION_MARGIN:
+        return []
+    coefs = np.abs(result.x[1:])
 
-    return bool((a @ result.x).max() > _SEPARATION_MARGIN)
+    return [int(i) for i in np.flatnonzero(coefs > 1e-9 * coefs.max())]
 
 
 def _fit_logistic(
@@ -337,7 +343,8 @@ def _fit_logistic(
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, whether the features separate the labels (``separated``, None
-        if that couldn't be checked), why scikit-learn finished the fit with L-BFGS
+        if that couldn't be checked) and the positions in ``keep`` of those in the
+        separating direction found (``separating``), why scikit-learn finished the fit with L-BFGS
         (``fallback``, None if it didn't), and the number of rows with a fitted
         probability numerically 0 or 1 (``n_saturated``); or None when the rows have
         one label or no feature varies.
@@ -350,7 +357,7 @@ def _fit_logistic(
     sd = np.sqrt(((x - mean) ** 2).mean(axis=0))
     z = (x - mean) / sd
     intercept, coefs, converged, fallback = _solve_logistic(y, z, max_iter, tol)
-    separated = _separates(y, np.c_[np.ones(len(y)), z])
+    separating = _separates(y, np.c_[np.ones(len(y)), z])
     p = _expit(intercept + z @ coefs)
 
     return {
@@ -361,8 +368,9 @@ def _fit_logistic(
         "coefs": coefs.tolist(),
         "n": len(y),
         "n_mutated": int(round(y.sum())),
-        "converged": converged and not separated,
-        "separated": separated,
+        "converged": converged and not separating,
+        "separated": None if separating is None else bool(separating),
+        "separating": separating or [],
         "fallback": fallback,
         "n_saturated": int(
             np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
@@ -506,8 +514,10 @@ def _log_model_fits(
         if model["separated"]:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
-                " labels, at least in part, so the loss has no minimum.",
+                " labels, at least in part, so the loss has no minimum (the separating"
+                " direction found uses %s).",
                 context,
+                ", ".join(model["features"][i] for i in model["separating"]),
             )
         elif not model["converged"]:
             logger.warning(

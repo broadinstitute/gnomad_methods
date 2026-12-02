@@ -24,7 +24,11 @@ from gnomad.utils.constraint import (
     screen_regional_mutation_rate_features,
     tune_regional_mutation_rate_penalty,
 )
-from gnomad.utils.constraint.regional_mutation_rate import _wald_test, logger
+from gnomad.utils.constraint.regional_mutation_rate import (
+    _separates,
+    _wald_test,
+    logger,
+)
 
 INTERVAL_TYPE = hl.tinterval(hl.tlocus("GRCh38"))
 """Type of the window intervals in the test feature and rate Tables."""
@@ -46,6 +50,20 @@ How close to 0 the gradient of the penalized mean log loss is at a fit.
 scikit-learn's Newton solver stops when its largest component is at most ``tol``,
 1e-8 by default.
 """
+
+
+NEWTON_NOT_CONVERGED = "Newton solver did not converge after 3 iterations."
+"""scikit-learn's warning that the Newton solver ran out of iterations."""
+
+LINE_SEARCH_FALLBACK = (
+    "Line search of Newton solver NewtonCholeskySolver at iteration #3 did not"
+    " converge after 21 line search refinement iterations. It will now resort to lbfgs"
+    " instead."
+)
+"""scikit-learn's warning that a failed line search hands the fit to L-BFGS."""
+
+LBFGS_FAILED = "lbfgs failed to converge after 2 iteration(s) (status=1)"
+"""scikit-learn's warning that L-BFGS failed (the start of it)."""
 
 
 def _expit(x: np.ndarray) -> np.ndarray:
@@ -103,7 +121,7 @@ def _heavy_tailed_rows() -> List[Dict]:
     Return 200 rows of three lognormal features, labeled by a logistic model of ``a``.
 
     The features have an sd of 2 on the log scale, so a few standardized values are
-    far out. The second full Newton step from the start overshoots on these rows.
+    far out.
     """
     rng = np.random.default_rng(52)
     log_x = rng.normal(size=(200, 3))
@@ -117,8 +135,7 @@ def _rounding_rows() -> List[Dict]:
 
     The features have an sd of 2.5 on the log scale, so a few standardized values are
     far out. The log loss of these rows has a minimum, but at it 4 rows' fitted
-    probabilities round to 0. At a penalty of 0.5 (0.01 per row), full Newton steps
-    from the start overshoot on these rows and don't converge.
+    probabilities round to 0.
     """
     rng = np.random.default_rng(23)
     x = np.exp(2.5 * rng.normal(size=(50, 3)))
@@ -350,8 +367,9 @@ class TestFitRegionalMutationRateModels:
         """
         Test that the fit reaches the minimum on heavy-tailed rows.
 
-        A few standardized values are far out, so a full Newton step from the start
-        overshoots; scikit-learn's Newton solver searches along each step.
+        A few standardized values are far out, which made an earlier fit, started at
+        the label rate's intercept, overshoot to a singular Hessian and raise an
+        error. The gradient is 0 at the fit.
         """
         rows = _heavy_tailed_rows()
         model = _models(
@@ -366,8 +384,9 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a penalized fit reaches the minimum on heavy-tailed rows.
 
-        A few standardized values are far out, so a full step can overshoot;
-        scikit-learn's Newton solver searches along each step.
+        A few standardized values of these lognormal rows are far out, which kept an
+        earlier fit with full Newton steps from converging at this penalty. The
+        gradient of the penalized objective is 0 at the fit.
         """
         rows = _rounding_rows()
         model = _models(
@@ -453,20 +472,30 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    def test_collinear_features(self) -> None:
+    def test_collinear_features(self, caplog: pytest.LogCaptureFixture) -> None:
         """
         Test that collinear features fit with the same predictions as without them.
 
         ``c`` is a linear function of ``a``, so the Hessian is singular: the Newton
         step can't be solved, and scikit-learn finishes the fit with L-BFGS, warning
         with SciPy's LinAlgWarning, not a ConvergenceWarning, so the fit converges.
-        statsmodels, which fit these models before, inverted the Hessian after the fit
-        and could raise LinAlgError, leaving the context without a model.
+        The fallback is logged, since the collinear features' coefficients aren't
+        identifiable. statsmodels, which fit these models before, inverted the
+        Hessian after the fit and could raise LinAlgError, leaving the context
+        without a model.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
-        model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
-        )["AAA"]
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                )
+            )["AAA"]
+        assert any(
+            m.startswith("AAA: scikit-learn's Newton solver hit a singular Hessian")
+            and "coefficients aren't identifiable" in m
+            for m in _warnings(caplog)
+        )
         without_c = _models(
             fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
         )["AAA"]
@@ -511,11 +540,12 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a fit whose features separate the labels is flagged and not applied.
 
-        The log loss of these rows has no minimum, but scikit-learn's Newton solver
-        can stop without a warning, so only the linear program finds the separation;
-        with ``c`` separating the labels in part, no fitted probability rounds to 0
-        or 1 either. The model is marked not converged, so its context gets a rate of
-        1.0 when the rates are applied.
+        The log loss of these rows has no minimum. With ``c`` separating the labels
+        in part, scikit-learn's Newton solver stops without a warning and no fitted
+        probability rounds to 0 or 1, so only the linear program finds the
+        separation; on the completely separated rows scikit-learn also warns. The
+        warning says the features separate the labels either way. The model is marked
+        not converged, so its context gets a rate of 1.0 when the rates are applied.
         """
         if separation == "partial":
             separated = _separated_rows()
@@ -746,8 +776,8 @@ class TestFitRegionalMutationRateModels:
         assert not model.converged
         messages = [m for m in _warnings(caplog) if "AAA did not converge" in m]
         assert messages == [
-            "The model fit for AAA did not converge: it may need more iterations"
-            " (max_iter)."
+            "The model fit for AAA did not converge: it ran out of iterations"
+            " (max_iter), or the L-BFGS fit scikit-learn fell back to failed."
         ]
 
     def test_penalized_fit_of_correlated_features_converges(self) -> None:
@@ -796,38 +826,57 @@ class TestFitRegionalMutationRateModels:
         )
 
     @pytest.mark.parametrize("penalty", [0.0, 0.3])
-    def test_fit_flagged_by_scikit_learn(
-        self, monkeypatch: pytest.MonkeyPatch, penalty: float
+    @pytest.mark.parametrize(
+        "messages, converged",
+        [
+            ([NEWTON_NOT_CONVERGED], False),
+            ([LINE_SEARCH_FALLBACK], True),
+            ([LINE_SEARCH_FALLBACK, LBFGS_FAILED], False),
+        ],
+    )
+    def test_convergence_warnings(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        messages: List[str],
+        converged: bool,
+        penalty: float,
     ) -> None:
         """
-        Test that a fit scikit-learn warns about isn't converged.
+        Test which of scikit-learn's ConvergenceWarnings mark a fit not converged.
 
-        scikit-learn warns when the Newton solver's line search fails before
-        ``max_iter``, as well as when it runs out of iterations, so the warning, not
-        the number of iterations, decides ``converged``. Its other warnings don't,
-        such as the LinAlgWarning of collinear features.
+        A warning that the Newton solver ran out of iterations does, and so does one
+        that L-BFGS failed. A warning that a failed Newton step makes it "resort to
+        lbfgs" only announces the fallback, so it doesn't: whether the fit converged
+        is then L-BFGS's result. The fallback is logged.
         """
         original = LogisticRegression.fit
 
         def fit(self, *args, **kwargs):
             result = original(self, *args, **kwargs)
-            warnings.warn("Line search did not converge.", ConvergenceWarning)
+            for message in messages:
+                warnings.warn(message, ConvergenceWarning)
             return result
 
         monkeypatch.setattr(LogisticRegression, "fit", fit)
-        model = _models(
-            fit_regional_mutation_rate_models(
-                _prepared(_training_rows(), {"AAA": ["a", "b"]}), penalty
-            )
-        )["AAA"]
-        assert not model.converged
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_training_rows(), {"AAA": ["a", "b"]}), penalty
+                )
+            )["AAA"]
+        assert model.converged == converged
+        assert any(
+            m.startswith("AAA: scikit-learn's Newton solver hit a failed Newton step")
+            for m in _warnings(caplog)
+        ) == (LINE_SEARCH_FALLBACK in messages)
 
     def test_tol(self) -> None:
         """
         Test that ``tol`` sets when each fit stops.
 
-        With a loose tolerance on the gradient, the fit stops after two Newton steps
-        and reports converged, with a gradient of about 0.01 rather than 0.
+        With a loose tolerance on the gradient, the fit stops early and reports
+        converged, with a gradient above 1e-3 rather than 0.
         """
         rows = _training_rows()
         model = _models(
@@ -992,6 +1041,64 @@ class TestScreenRegionalMutationRateFeatures:
         assert c.p_value > 0.5
         assert screen[("AAA", "a")].p_value < 1e-10
 
+    def test_check_separation(self, caplog: pytest.LogCaptureFixture) -> None:
+        """
+        Test that with ``check_separation`` a separating feature gets no p-value.
+
+        ``c`` separates the labels in part, so its fit is marked not converged, and
+        logged; ``a`` doesn't, so its fit is the same as without the check. The
+        Table records the setting.
+        """
+        ht = _prepared(_separated_rows(), {"AAA": ["a", "c"]})
+        with caplog.at_level(logging.WARNING):
+            checked_ht = screen_regional_mutation_rate_features(
+                ht, check_separation=True
+            )
+            checked = {(r.context, r.feature): r for r in checked_ht.collect()}
+        c = checked[("AAA", "c")]
+        assert not c.converged
+        assert (c.coef, c.se, c.p_value) == (None, None, None)
+        assert checked[("AAA", "a")] == self._screen(ht)[("AAA", "a")]
+        assert hl.eval(checked_ht.check_separation)
+        assert any(
+            "did not converge or their feature separates the labels" in m
+            and m.endswith(": AAA|c.")
+            for m in _warnings(caplog)
+        )
+
+    @pytest.mark.parametrize(
+        "case, separated",
+        [("complete", True), ("partial", True), ("tie", True), ("none", False)],
+    )
+    def test_one_feature_separation_check(self, case: str, separated: bool) -> None:
+        """
+        Test the one-feature separation check against the linear program.
+
+        With one feature, ``_separates`` checks whether every mutated row is on one
+        side of every background row, ties allowed. The linear program it uses with
+        more features gives the same answer.
+        """
+        rng = np.random.default_rng(4)
+        y = (rng.random(200) < 0.3).astype(float)
+        x = rng.normal(size=200)
+        if case == "complete":
+            x = np.where(y == 1, np.abs(x) + 0.1, -np.abs(x))
+        elif case == "partial":
+            x = np.where(y == 1, 0.0, np.round(np.abs(x)))
+        elif case == "tie":
+            x = np.where(y == 1, 1.0 + np.abs(x), np.minimum(np.abs(x), 1.0))
+        exog = np.c_[np.ones(len(y)), (x - x.mean()) / x.std()]
+        a = np.where(y == 1, 1.0, -1.0)[:, None] * exog
+        lp = scipy.optimize.linprog(
+            -a.sum(axis=0),
+            A_ub=-a,
+            b_ub=np.zeros(len(y)),
+            bounds=(-1, 1),
+            method="highs",
+        )
+        assert _separates(y, exog) == separated
+        assert ((a @ lp.x).max() > 1e-6) == separated
+
     def test_wald_test_that_cant_be_computed(self) -> None:
         """
         Test that a singular or non-finite information matrix gives no p-value.
@@ -1013,8 +1120,8 @@ class TestScreenRegionalMutationRateFeatures:
         Test that ``max_iter`` and ``tol`` reach the fits.
 
         One iteration from 0 doesn't converge at the default tolerance, so the fit
-        has no p-value, and is logged. With a tolerance larger than the gradient
-        after the first step, the fit converges there, short of the full fit.
+        has no p-value, and is logged. With a tolerance larger than any gradient, the
+        fit converges after its first step, short of the full fit.
         """
         ht = _prepared(_training_rows(), {"AAA": ["a"]})
         with caplog.at_level(logging.WARNING):
@@ -1026,7 +1133,7 @@ class TestScreenRegionalMutationRateFeatures:
             None,
         )
         assert any("1 of 1 screen fits" in m for m in _warnings(caplog))
-        loose = screen_regional_mutation_rate_features(ht, max_iter=2, tol=10.0)
+        loose = screen_regional_mutation_rate_features(ht, tol=10.0)
         full = screen_regional_mutation_rate_features(ht)
         loose, full = loose.collect()[0], full.collect()[0]
         assert loose.converged
@@ -1303,9 +1410,9 @@ class TestTuneRegionalMutationRatePenalty:
         """
         Test that nothing is scored when every row is in one fold, or in none.
 
-        The warning says why. With one fold it blamed the training rows for having
-        one label or no varying feature, though there were no training rows;
-        gnomad-constraint's ``--test`` run, with features on chr20 only, hits this.
+        The warning says why, without blaming the training rows, of which there are
+        none; gnomad-constraint's ``--test`` run, with features on chr20 only, hits
+        this.
         """
         rows = [{**r, "fold": fold} for r in _training_rows()]
         with caplog.at_level(logging.WARNING):
@@ -1359,9 +1466,8 @@ class TestTuneRegionalMutationRatePenalty:
         """
         Test that the penalties can be a numpy array or a generator, as well as a list.
 
-        ``if not penalties`` raised numpy's ambiguous truth value error on an array,
-        and said no penalties were given for ``np.array([0.0])``; a generator was used
-        up by the checks and left nothing to fit.
+        A numpy array has no truth value, ``np.array([0.0])`` is one penalty, not
+        none, and a generator mustn't be used up by the checks before the fits.
         """
         ht = _prepared(_training_rows(seed=2), {"AAA": ["a", "b"]}, fold=True)
         grid = np.logspace(0, 2, 3)
@@ -1439,20 +1545,49 @@ class TestTuneRegionalMutationRatePenalty:
         Test that a penalty whose tuning fits didn't converge isn't chosen.
 
         On these rows the unpenalized fits have no minimum, since ``c`` separates the
-        labels in part, but they have the lower held-out loss, so
-        choose_regional_mutation_rate_penalty, which ignored ``converged``, chose 0.
-        The separation check marks those fits not converged, so 300 is chosen.
+        labels in part, but they have the lower held-out loss. The separation check
+        marks those fits not converged, and only those, so 300 is chosen.
         """
         ht = tune_regional_mutation_rate_penalty(
             _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}, fold=True),
             [0.0, 300.0],
         )
-        converged_at_0 = [r.converged for r in ht.collect() if r.penalty == 0.0]
+        converged = {(r.penalty, r.fold): r.converged for r in ht.collect()}
         with caplog.at_level(logging.WARNING):
             chosen = choose_regional_mutation_rate_penalty(ht, 1.0)
-        assert not any(converged_at_0)
+        assert converged == {
+            (0.0, "even"): False,
+            (0.0, "odd"): False,
+            (300.0, "even"): True,
+            (300.0, "odd"): True,
+        }
         assert chosen == 300.0
         assert any("they aren't chosen" in m for m in _warnings(caplog))
+
+    def test_unchecked_separation_is_logged(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that an unpenalized tuning fit whose separation check fails is logged.
+
+        It still counts as converged, as in the fit, and is scored.
+        """
+        monkeypatch.setattr(
+            scipy.optimize,
+            "linprog",
+            lambda *args, **kwargs: scipy.optimize.OptimizeResult(status=1),
+        )
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(_training_rows(seed=2), {"AAA": ["a", "b"]}, fold=True),
+                [0.0, 30.0],
+            )
+        assert all(r.converged for r in ht.collect())
+        assert any(
+            "couldn't be checked for the unpenalized tuning fits" in m
+            and m.endswith(": AAA (even), AAA (odd).")
+            for m in _warnings(caplog)
+        )
 
 
 class TestChooseRegionalMutationRatePenalty:
@@ -1503,7 +1638,7 @@ class TestChooseRegionalMutationRatePenalty:
                 penalty=hl.tfloat64,
                 context=hl.tstr,
                 fold=hl.tstr,
-                n_test=hl.tint64,
+                n_test=hl.tint32,
                 log_loss=hl.tfloat64,
                 converged=hl.tbool,
             ),
@@ -1555,7 +1690,7 @@ class TestChooseRegionalMutationRatePenalty:
             ht = ht.annotate(
                 n_test=hl.if_else(
                     (ht.penalty == 0.3) & (ht.context == "ACG"),
-                    hl.int64(11),
+                    hl.int32(11),
                     ht.n_test,
                 )
             )
@@ -1575,7 +1710,7 @@ class TestChooseRegionalMutationRatePenalty:
         ht = self._tuning_ht()
         extra = ht.filter((ht.penalty == 0.3) & (ht.context == "ACG"))
         if not same_n_test:
-            extra = extra.annotate(n_test=hl.int64(11))
+            extra = extra.annotate(n_test=hl.int32(11))
         with pytest.raises(ValueError, match=r"more than one row.*\[0.3\]"):
             choose_regional_mutation_rate_penalty(ht.union(extra), 1.0)
 

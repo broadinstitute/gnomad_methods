@@ -86,6 +86,9 @@ They only announce the fallback; whether the fit converged is L-BFGS's result. S
 """
 
 
+########################################################################################
+# Functions for preparing the training Table.
+########################################################################################
 def _check_feature_types(
     ht: hl.Table, features: Union[List[str], Dict[str, List[str]]]
 ) -> None:
@@ -164,6 +167,9 @@ def prepare_regional_mutation_rate_training_ht(
     return ht.select_globals(features=features_expr)
 
 
+########################################################################################
+# Functions for checking and collecting the training rows.
+########################################################################################
 def _complete_training_rows(
     ht: hl.Table, fields: List[str]
 ) -> Tuple[hl.Table, Dict[str, List[str]]]:
@@ -229,16 +235,6 @@ def _complete_training_rows(
     return ht, {c: list(f) for c, f in features.items()}
 
 
-def _expit(eta: np.ndarray) -> np.ndarray:
-    """
-    Get the logistic function of ``eta`` without overflow.
-
-    :param eta: Linear predictors.
-    :return: Probabilities.
-    """
-    return np.exp(-np.logaddexp(0, -eta))
-
-
 def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
     """
     Collect each context's training rows to the driver as numpy arrays.
@@ -263,6 +259,19 @@ def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
         )
 
     return contexts
+
+
+########################################################################################
+# Functions for fitting one context's logistic model on the driver.
+########################################################################################
+def _expit(eta: np.ndarray) -> np.ndarray:
+    """
+    Get the logistic function of ``eta`` without overflow.
+
+    :param eta: Linear predictors.
+    :return: Probabilities.
+    """
+    return np.exp(-np.logaddexp(0, -eta))
 
 
 def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
@@ -434,6 +443,9 @@ def _solve_logistic(
     return float(fit.intercept_[0]), fit.coef_[0], converged, fallback
 
 
+########################################################################################
+# Functions for fitting the models.
+########################################################################################
 def fit_regional_mutation_rate_models(
     ht: hl.Table, max_iter: int = 100, tol: float = 1e-8
 ) -> hl.Table:
@@ -581,6 +593,9 @@ def _models_ht(models: Dict[str, Dict[str, Any]]) -> hl.Table:
     )
 
 
+########################################################################################
+# Functions for applying the models to windows.
+########################################################################################
 def _model_rate_expr(
     features_expr: hl.expr.StructExpression, model: hl.Struct
 ) -> hl.expr.Float64Expression:
@@ -715,6 +730,9 @@ def _models_to_apply(
     return models
 
 
+########################################################################################
+# Functions for normalizing the rates.
+########################################################################################
 def regional_mutation_rate_normalization_factors_agg_expr(
     context_expr: hl.expr.StringExpression,
     rate_expr: hl.expr.Float64Expression,

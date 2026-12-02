@@ -13,6 +13,7 @@ import statsmodels.api as sm
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 
+import gnomad.utils.constraint.regional_mutation_rate as rrm
 from gnomad.utils.constraint import (
     MODELS_HT_SCHEMA,
     choose_regional_mutation_rate_penalty,
@@ -43,12 +44,13 @@ ROW_TYPE = hl.tstruct(
 )
 """Row type of the test training Tables."""
 
-GRADIENT_TOL = 1e-8
+GRADIENT_TOL = 1e-12
 """
-How close to 0 the gradient of the penalized mean log loss is at a fit.
+How close to 0 the gradient of the penalized mean log loss must be at a fit.
 
 scikit-learn's Newton solver stops when its largest component is at most ``tol``,
-1e-8 by default.
+so the tests that check the gradient fit with this ``tol``, tighter than the
+default of 1e-8: a fit that stops a step early then fails them.
 """
 
 
@@ -321,9 +323,9 @@ class TestFitRegionalMutationRateModels:
         rows = _training_rows()
         ht = _prepared(rows, {"AAA": ["a", "b"]})
         models_ht = (
-            fit_regional_mutation_rate_models(ht)
+            fit_regional_mutation_rate_models(ht, tol=GRADIENT_TOL)
             if penalty is None
-            else fit_regional_mutation_rate_models(ht, penalty)
+            else fit_regional_mutation_rate_models(ht, penalty, tol=GRADIENT_TOL)
         )
         assert models_ht.ridge_penalty.dtype == hl.tfloat64
         assert hl.eval(models_ht.ridge_penalty) == float(penalty or 0.0)
@@ -373,7 +375,9 @@ class TestFitRegionalMutationRateModels:
         """
         rows = _heavy_tailed_rows()
         model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), tol=GRADIENT_TOL
+            )
         )["AAA"]
         assert model.converged
         assert self._gradient(rows, model) == pytest.approx(
@@ -391,7 +395,7 @@ class TestFitRegionalMutationRateModels:
         rows = _rounding_rows()
         model = _models(
             fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), 0.5
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), 0.5, tol=GRADIENT_TOL
             )
         )["AAA"]
         assert model.converged
@@ -403,24 +407,57 @@ class TestFitRegionalMutationRateModels:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """
-        Test that a penalized fit isn't logged for fitted probabilities of 0 or 1.
+        Test that a penalized fit with fitted probabilities of 0 or 1 is logged too.
 
         At a penalty of 5e-4 a fitted probability of these rows still rounds to 0 at
-        the minimum. The penalty gives the objective a minimum, so unlike an
-        unpenalized fit, the rounding can't mean the features separate the labels.
+        the minimum. A small penalty doesn't keep a fit from extreme rates, so this
+        is logged as it is without a penalty, though the fit converges.
         """
         rows = _rounding_rows()
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]}), 5e-4
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), 5e-4, tol=GRADIENT_TOL
                 )
             )["AAA"]
         assert model.converged
         assert self._gradient(rows, model, 5e-4) == pytest.approx(
             [0, 0, 0, 0], abs=GRADIENT_TOL
         )
-        assert not any("fitted probability" in m for m in _warnings(caplog))
+        assert any(
+            "AAA: 1 training rows have a fitted probability numerically 0 or 1" in m
+            for m in _warnings(caplog)
+        )
+
+    @pytest.mark.parametrize("penalty", [1e-8, 600.0])
+    def test_penalized_fit_of_separated_rows_is_logged(
+        self, caplog: pytest.LogCaptureFixture, penalty: float
+    ) -> None:
+        """
+        Test that a penalized fit whose features separate the labels is logged.
+
+        A penalty gives the loss a minimum, so the fit converges, but at 1e-8 the
+        rate of a window with ``c`` 1 is extreme (about 4e-7), and nothing flagged
+        it. Separation is now checked at any penalty, and logged with the features
+        of the separating direction found and the penalty.
+        """
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}), penalty
+                )
+            )["AAA"]
+        assert model.converged
+        messages = [
+            m
+            for m in _warnings(caplog)
+            if m.startswith("AAA: its features separate the labels")
+        ]
+        assert len(messages) == 1
+        assert "c" in messages[0].split("direction found uses ")[1].split(")")[0].split(
+            ", "
+        )
+        assert f"The ridge penalty ({penalty})" in messages[0]
 
     @pytest.mark.parametrize("penalty", [-1.0, float("nan"), float("inf"), None, True])
     def test_fit_and_tune_reject_bad_penalties(self, penalty: float) -> None:
@@ -540,11 +577,11 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a fit whose features separate the labels is flagged and not applied.
 
-        The log loss of these rows has no minimum. With ``c`` separating the labels
-        in part, scikit-learn's Newton solver stops without a warning and no fitted
-        probability rounds to 0 or 1, so only the linear program finds the
-        separation; on the completely separated rows scikit-learn also warns. The
-        warning says the features separate the labels either way. The model is marked
+        The log loss of these rows has no minimum, but scikit-learn doesn't report
+        either fit as failed: with ``c`` separating the labels in part, its Newton
+        solver stops without a warning, and on the completely separated rows it only
+        announces a fallback to L-BFGS. So only the linear program finds the
+        separation, and the warning says the features separate the labels. The model is marked
         not converged, so its context gets a rate of 1.0 when the rates are applied.
         """
         if separation == "partial":
@@ -615,7 +652,7 @@ class TestFitRegionalMutationRateModels:
         )
         model = _models(
             fit_regional_mutation_rate_models(
-                _prepared(rows, {"AAA": ["a", "b", "c"]}), 600.0
+                _prepared(rows, {"AAA": ["a", "b", "c"]}), 600.0, tol=GRADIENT_TOL
             )
         )["AAA"]
         assert model.converged
@@ -637,7 +674,7 @@ class TestFitRegionalMutationRateModels:
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), tol=GRADIENT_TOL
                 )
             )["AAA"]
         assert model.converged
@@ -824,7 +861,9 @@ class TestFitRegionalMutationRateModels:
         )
         model = _models(
             fit_regional_mutation_rate_models(
-                prepare_regional_mutation_rate_training_ht(ht, features), 1.0
+                prepare_regional_mutation_rate_training_ht(ht, features),
+                1.0,
+                tol=GRADIENT_TOL,
             )
         )["AAA"]
         assert model.converged
@@ -1571,6 +1610,41 @@ class TestTuneRegionalMutationRatePenalty:
         assert chosen == 300.0
         assert any("they aren't chosen" in m for m in _warnings(caplog))
 
+    def test_separation_is_checked_once_and_logged(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that each context and fold is checked for separation once, and logged.
+
+        Separation depends only on the training rows, so it is checked at the
+        smallest penalty only. On these rows ``c`` separates the labels in part: the
+        fits at a tiny penalty converge, and would be chosen, so the contexts and folds
+        are logged with the separating features.
+        """
+        calls = []
+        separates = _separates
+
+        def counting_separates(*args, **kwargs):
+            calls.append(1)
+            return separates(*args, **kwargs)
+
+        monkeypatch.setattr(rrm, "_separates", counting_separates)
+        with caplog.at_level(logging.WARNING):
+            ht = tune_regional_mutation_rate_penalty(
+                _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}, fold=True),
+                [1e-8, 300.0],
+            )
+        assert len(calls) == 2
+        assert all(r.converged for r in ht.collect())
+        messages = [
+            m
+            for m in _warnings(caplog)
+            if "contexts and folds the features separate" in m
+        ]
+        assert len(messages) == 1
+        assert "AAA (even: " in messages[0] and "AAA (odd: " in messages[0]
+        assert "c" in messages[0].split("AAA (even: ")[1].split(")")[0].split(", ")
+
     def test_unchecked_separation_is_logged(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1591,7 +1665,7 @@ class TestTuneRegionalMutationRatePenalty:
             )
         assert all(r.converged for r in ht.collect())
         assert any(
-            "couldn't be checked for the unpenalized tuning fits" in m
+            "couldn't be checked for these contexts and folds" in m
             and m.endswith(": AAA (even), AAA (odd).")
             for m in _warnings(caplog)
         )

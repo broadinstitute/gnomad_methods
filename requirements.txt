@@ -9,6 +9,7 @@ hail!=0.2.139
 hdbscan
 ipywidgets
 networkx
-scikit-learn
+scikit-learn>=1.2
+scipy
 slackclient==2.5.0
 statsmodels

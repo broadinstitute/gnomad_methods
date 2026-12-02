@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Union
 import hail as hl
 import numpy as np
 import pytest
+import scipy.optimize
 import scipy.stats
 import statsmodels.api as sm
 
@@ -462,39 +463,66 @@ class TestFitRegionalMutationRateModels:
         )["AAA"]
         assert model.converged
 
-    def test_separated_labels(self, caplog: pytest.LogCaptureFixture) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    @pytest.mark.parametrize("separation", ["partial", "complete"])
+    def test_separated_labels(
+        self, caplog: pytest.LogCaptureFixture, method: str, separation: str
+    ) -> None:
         """
-        Test that with ``newton`` a fit whose features separate the labels is flagged.
+        Test that a fit whose features separate the labels is flagged and not applied.
 
-        The log loss of these rows has no minimum, so statsmodels' Newton steps keep
-        moving ``c``'s coefficient and run out of iterations.
+        The log loss of these rows has no minimum. statsmodels' Newton steps run out of
+        iterations, but SLSQP stops normally, so only the linear program finds the
+        separation for ``fit_regularized``; with ``c`` separating the labels in part,
+        no fitted probability rounds to 0 or 1 either. The model is marked not
+        converged, so its context gets a rate of 1.0 when the rates are applied.
         """
+        if separation == "partial":
+            separated = _separated_rows()
+        else:
+            separated = [{**r, "y": int(r["a"] > 0.5)} for r in _training_rows()]
+        rows = separated + _training_rows(seed=1, context="ACG")
         with caplog.at_level(logging.WARNING):
-            model = _models(
-                fit_regional_mutation_rate_models(
-                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}),
-                    unpenalized_method="newton",
-                )
-            )["AAA"]
-        assert not model.converged
+            models_ht = fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b", "c"], "ACG": ["a", "b"]}),
+                unpenalized_method=method,
+            )
+            models = _models(models_ht)
+        assert not models["AAA"].converged
+        assert models["ACG"].converged
         assert any(
             "AAA did not converge" in m and "separate the labels" in m
             for m in _warnings(caplog)
         )
+        windows = hl.Table.parallelize(
+            [{"a": 0.0, "b": 5.0, "c": 1.0}],
+            hl.tstruct(a=hl.tfloat64, b=hl.tfloat64, c=hl.tfloat64),
+        )
+        windows = windows.annotate(
+            adj_r=regional_mutation_rate_expr(windows.row, models_ht, ["AAA", "ACG"])
+        )
+        assert windows.collect()[0].adj_r["AAA"] == 1.0
 
-    def test_separated_labels_with_fit_regularized(self) -> None:
-        """
-        Test that Gnocchi's ``fit_regularized`` reports a separated fit as converged.
-
-        SLSQP stops normally on these rows, though the log loss has no minimum, so
-        the fit isn't flagged; only ``newton`` flags it.
-        """
-        model = _models(
-            fit_regional_mutation_rate_models(
-                _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]})
-            )
-        )["AAA"]
+    def test_separation_check_that_fails_is_logged(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test that a separation check whose linear program fails is only logged."""
+        monkeypatch.setattr(
+            scipy.optimize,
+            "linprog",
+            lambda *args, **kwargs: scipy.optimize.OptimizeResult(status=1),
+        )
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_training_rows(), {"AAA": ["a", "b"]})
+                )
+            )["AAA"]
         assert model.converged
+        assert any(
+            "AAA: whether its features separate the labels couldn't be checked" in m
+            for m in _warnings(caplog)
+        )
 
     @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_fit_that_raises_has_no_model(

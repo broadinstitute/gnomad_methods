@@ -10,5 +10,6 @@ hdbscan
 ipywidgets
 networkx
 scikit-learn
+scipy
 slackclient==2.5.0
 statsmodels

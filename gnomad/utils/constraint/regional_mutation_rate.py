@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
+import scipy.optimize
 import statsmodels.api as sm
 
 logging.basicConfig(
@@ -64,6 +65,14 @@ Row type of a regional mutation rate models Table.
 _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 """
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
+"""
+
+_SEPARATION_MARGIN = 1e-6
+"""
+Margin above which a row counts as separated in :func:`_separates`.
+
+The margins are on the standardized features, with each coefficient in [-1, 1]:
+separated rows get margins of about 1, and the rest are 0 to rounding.
 """
 
 _UNPENALIZED_METHODS = ("fit_regularized", "newton")
@@ -265,6 +274,39 @@ def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
     return keep if keep and 0 < n_mutated < len(y) else None
 
 
+def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
+    """
+    Check whether the features separate the labels, even in part.
+
+    The labels are separated when some linear predictor is at least 0 on every
+    mutated row and at most 0 on every background row, and not 0 on every row. The
+    log loss then has no minimum, so no fit can converge (Albert and Anderson,
+    1984). This solves Konis's (2007) linear program, as R's `detectseparation
+    <https://cran.r-project.org/package=detectseparation>`_ package does: maximize
+    the summed margins ``s * (exog @ beta)``, with ``s`` 1 on mutated rows and -1 on
+    background rows, keeping every margin at least 0 and each coefficient in [-1, 1].
+    ``beta = 0`` gives 0, so the labels are separated when some margin is above
+    :data:`_SEPARATION_MARGIN`.
+
+    :param y: 0/1 labels.
+    :param exog: Standardized feature matrix with a leading column of ones.
+    :return: Whether the features separate the labels, or None if the linear
+        program wasn't solved.
+    """
+    a = np.where(y == 1, 1.0, -1.0)[:, None] * exog
+    result = scipy.optimize.linprog(
+        -a.sum(axis=0),
+        A_ub=-a,
+        b_ub=np.zeros(len(y)),
+        bounds=(-1, 1),
+        method="highs",
+    )
+    if result.status != 0:
+        return None
+
+    return bool((a @ result.x).max() > _SEPARATION_MARGIN)
+
+
 def _check_unpenalized_method(unpenalized_method: str) -> None:
     """
     Check that ``unpenalized_method`` is one of :data:`_UNPENALIZED_METHODS`.
@@ -304,8 +346,8 @@ def _fit_logistic(
       Gnocchi's own model fitting code isn't published, but its saved models are
       fits of this kind. ``max_iter`` and ``tol`` are
       SLSQP's iteration limit and accuracy, by default statsmodels' 1000 and 1e-10, as
-      Gnocchi used. It reports converged whenever SLSQP stops normally, also when the
-      features separate the labels and the loss has no minimum.
+      Gnocchi used. SLSQP can stop normally even when the features separate the
+      labels and the loss has no minimum.
     - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
       changes no coefficient by more than ``tol`` (default 1e-8) before it has taken
       ``max_iter`` steps (default 50); statsmodels reports a fit that takes all
@@ -313,6 +355,10 @@ def _fit_logistic(
       doesn't converge. It has no step halving, and statsmodels adds only an
       absolute ridge of 1e-10 to the Hessian, so nearly collinear features can keep
       it from converging.
+
+    Either way, whether the features separate the labels, even in part, is checked
+    by linear programming (:func:`_separates`), and a fit whose features separate
+    them is reported not converged.
 
     After either fit, statsmodels also inverts the Hessian for standard errors, which
     the models don't use. On exactly collinear features that can fail, depending on
@@ -331,11 +377,12 @@ def _fit_logistic(
         :data:`_UNPENALIZED_METHODS`. Default is ``"fit_regularized"``.
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
-        ``converged``, the number of rows with a fitted probability numerically 0 or
-        1 (``n_saturated``), and statsmodels' results (``result``); only ``keep``,
-        ``n``, ``n_mutated``, and ``error``, the message, when the fit raised numpy's
-        LinAlgError (a singular or non-finite Hessian); or None when the rows have
-        one label or no feature varies.
+        ``converged``, whether the features separate the labels (``separated``, None
+        if that couldn't be checked), the number of rows with a fitted probability
+        numerically 0 or 1 (``n_saturated``), and statsmodels' results
+        (``result``); only ``keep``, ``n``, ``n_mutated``, and ``error``, the
+        message, when the fit raised numpy's LinAlgError (a singular or non-finite
+        Hessian); or None when the rows have one label or no feature varies.
     """
     keep = _varying_features(y, x)
     if keep is None:
@@ -360,6 +407,7 @@ def _fit_logistic(
             # Gnocchi's screen and Ruchit's refits did.
             return {"keep": keep, "n": n, "n_mutated": n_mutated, "error": str(error)}
     p = _expit(beta[0] + z @ beta[1:])
+    separated = _separates(y, exog)
 
     return {
         "keep": keep,
@@ -369,7 +417,8 @@ def _fit_logistic(
         "coefs": beta[1:].tolist(),
         "n": n,
         "n_mutated": n_mutated,
-        "converged": converged,
+        "converged": converged and not separated,
+        "separated": separated,
         "n_saturated": int(
             np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
         ),
@@ -436,15 +485,16 @@ def fit_regional_mutation_rate_models(
     driver, so checkpoint it first if it is expensive to compute. Each context is fit
     on the driver by statsmodels (:func:`_fit_logistic`), by default with Gnocchi's
     ``Logit.fit_regularized(method="l1", alpha=0)``. Features that separate the
-    labels, even in part, leave the loss without a minimum. ``"newton"`` then doesn't
-    converge, but ``"fit_regularized"`` reports converged wherever SLSQP stops, so
-    only the warning about fitted probabilities numerically 0 or 1 can point to it;
-    that warning is logged, as R's glm.fit warns, without changing ``converged``.
-    ``"newton"`` may also not converge on collinear or nearly collinear features,
-    though its predictions are right. A fit that raises numpy's LinAlgError (a
-    singular or non-finite Hessian) leaves its context without a model, as Ruchit's
-    refits did. Contexts with no model, features left out because they are constant,
-    fits that raise, and fits that don't converge are logged.
+    labels, even in part, leave the loss without a minimum, though SLSQP can still
+    stop normally. So each fit is checked for separation by linear programming, as
+    in R's detectseparation package, and a fit whose features separate the labels
+    is marked not converged, whichever method fit it. Fitted probabilities
+    numerically 0 or 1 are logged, as R's glm.fit warns, without changing
+    ``converged``. ``"newton"`` may also not converge on collinear or nearly
+    collinear features, though its predictions are right. A fit that raises numpy's
+    LinAlgError (a singular or non-finite Hessian) leaves its context without a
+    model, as Ruchit's refits did. Contexts with no model, features left out because
+    they are constant, fits that raise, and fits that don't converge are logged.
     Feature values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
@@ -489,16 +539,26 @@ def fit_regional_mutation_rate_models(
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)
         models[context] = {**model, "features": [features[i] for i in model["keep"]]}
-        if not model["converged"]:
+        if model["separated"]:
             logger.warning(
-                "The model fit for %s did not converge: its features may separate the"
-                " labels, at least in part, or be collinear.",
+                "The model fit for %s did not converge: its features separate the"
+                " labels, at least in part, so the loss has no minimum.",
+                context,
+            )
+        elif not model["converged"]:
+            logger.warning(
+                "The model fit for %s did not converge: it may need more iterations,"
+                " or its features may be collinear.",
+                context,
+            )
+        if model["separated"] is None:
+            logger.warning(
+                "%s: whether its features separate the labels couldn't be checked.",
                 context,
             )
         if model["n_saturated"]:
             logger.warning(
-                "%s: %d training rows have a fitted probability numerically 0 or 1,"
-                " so its features may separate the labels.",
+                "%s: %d training rows have a fitted probability numerically 0 or 1.",
                 context,
                 model["n_saturated"],
             )
@@ -582,9 +642,9 @@ def regional_mutation_rate_expr(
 
     Models that didn't converge (``converged`` is False) are skipped by default, with
     a warning naming them: their contexts get a rate of 1.0, as if they had no model.
-    A model whose features separate the labels can give rates far from 1 that mean
-    nothing. With ``skip_non_converged`` False they are applied as fit, still with
-    the warning.
+    These include models whose features separate the labels, which can give rates
+    far from 1 that mean nothing. With ``skip_non_converged`` False they are applied
+    as fit, still with the warning.
 
     .. note::
 

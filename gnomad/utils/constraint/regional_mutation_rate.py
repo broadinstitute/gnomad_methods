@@ -119,6 +119,43 @@ hundred iterations.
 """
 
 
+def _check_feature_types(
+    ht: hl.Table,
+    features: Union[List[str], Dict[str, List[str]]],
+    fold_expr: Optional[hl.expr.StringExpression],
+) -> None:
+    """
+    Check that the features are numeric or boolean fields and the fold is a string.
+
+    ``hl.float64`` also parses strings, so a string feature would only fail, or be
+    misread, when the models are fit.
+
+    :param ht: Training Table with the feature fields.
+    :param features: Feature fields: one list, or a dict of context to list.
+    :param fold_expr: Fold of each row, or None.
+    :return: None.
+    """
+    feature_fields = (
+        [f for fs in features.values() for f in fs]
+        if isinstance(features, dict)
+        else features
+    )
+    not_numeric = [
+        f
+        for f in dict.fromkeys(feature_fields)
+        if not isinstance(ht[f], hl.expr.NumericExpression)
+    ]
+    if not_numeric:
+        raise ValueError(
+            "Features must be numeric or boolean fields; these are not:"
+            f" {', '.join(not_numeric)}."
+        )
+    if fold_expr is not None and fold_expr.dtype != hl.tstr:
+        raise ValueError(
+            f"fold_expr must be a string expression, not {fold_expr.dtype}."
+        )
+
+
 def prepare_regional_mutation_rate_training_ht(
     ht: hl.Table,
     features: Union[List[str], Dict[str, List[str]]],
@@ -152,28 +189,7 @@ def prepare_regional_mutation_rate_training_ht(
         row's features in order (missing, with a dict, for a context not in it). Its
         only global is ``features``.
     """
-    # hl.float64 also parses strings, so a string field would only fail, or be
-    # misread, when the models are fit.
-    feature_fields = (
-        [f for fs in features.values() for f in fs]
-        if isinstance(features, dict)
-        else features
-    )
-    not_numeric = [
-        f
-        for f in dict.fromkeys(feature_fields)
-        if not isinstance(ht[f], hl.expr.NumericExpression)
-    ]
-    if not_numeric:
-        raise ValueError(
-            "Features must be numeric or boolean fields; these are not:"
-            f" {', '.join(not_numeric)}."
-        )
-    if fold_expr is not None and fold_expr.dtype != hl.tstr:
-        raise ValueError(
-            f"fold_expr must be a string expression, not {fold_expr.dtype}."
-        )
-
+    _check_feature_types(ht, features, fold_expr)
     context_expr = ht.context if context_expr is None else context_expr
     # x holds a row's features in one array, so they are all converted to float64.
     if isinstance(features, dict):
@@ -674,7 +690,8 @@ def fit_regional_mutation_rate_models(
     collinear features, though its predictions are right. A fit that raises numpy's
     LinAlgError (a singular or non-finite Hessian) leaves its context without a
     model, as Ruchit's refits did. Contexts with no model, features left out because
-    they are constant, fits that raise, and fits that don't converge are logged.
+    they are constant, fits that raise, and fits that don't converge are logged
+    (:func:`_log_model_fits`).
     Feature values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
@@ -698,7 +715,7 @@ def fit_regional_mutation_rate_models(
     _check_unpenalized_method(unpenalized_method)
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
     rows = _collect_context_rows(ht)
-    models, failed = {}, []
+    models, failed = {}, {}
     for context, features in context_features.items():
         r = rows.get(context)
         model = (
@@ -709,21 +726,47 @@ def fit_regional_mutation_rate_models(
             else None
         )
         if model is None:
+            continue
+        if "error" in model:
+            failed[context] = model["error"]
+            continue
+        # statsmodels' results hold a copy of the context's rows; they aren't needed.
+        del model["result"]
+        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
+    _log_model_fits(context_features, models, failed, ridge_penalty)
+
+    return _models_ht(models).annotate_globals(ridge_penalty=float(ridge_penalty))
+
+
+def _log_model_fits(
+    context_features: Dict[str, List[str]],
+    models: Dict[str, Dict[str, Any]],
+    failed: Dict[str, str],
+    penalty: float,
+) -> None:
+    """
+    Log each context with no model, and each model's constant features and problems.
+
+    :param context_features: Features of each context that was to be modeled.
+    :param models: Model of each modeled context, from :func:`_fit_logistic`.
+    :param failed: Error message of each context whose fit raised LinAlgError.
+    :param penalty: Ridge penalty the models were fit with.
+    :return: None.
+    """
+    for context, features in context_features.items():
+        if context in failed:
+            continue
+        model = models.get(context)
+        if model is None:
             logger.info(
                 "No model for %s: no complete rows of one label, or no feature"
                 " varies.",
                 context,
             )
             continue
-        if "error" in model:
-            failed.append(f"{context} ({model['error']})")
-            continue
-        # statsmodels' results hold a copy of the context's rows; they aren't needed.
-        del model["result"]
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)
-        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
         if model["separated"]:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
@@ -735,14 +778,14 @@ def fit_regional_mutation_rate_models(
                 "The model fit for %s did not converge: it may need more iterations"
                 " (max_iter)%s.",
                 context,
-                "" if ridge_penalty else ", or its features may be collinear",
+                "" if penalty else ", or its features may be collinear",
             )
         if model["separated"] is None:
             logger.warning(
                 "%s: whether its features separate the labels couldn't be checked.",
                 context,
             )
-        if model["n_saturated"] and not ridge_penalty:
+        if model["n_saturated"] and not penalty:
             logger.warning(
                 "%s: %d training rows have a fitted probability numerically 0 or 1.",
                 context,
@@ -752,10 +795,19 @@ def fit_regional_mutation_rate_models(
         logger.warning(
             "The model fits of these contexts raised LinAlgError (a singular or"
             " non-finite Hessian), so they have no model: %s.",
-            ", ".join(failed),
+            ", ".join(f"{c} ({e})" for c, e in failed.items()),
         )
     logger.info("%d of %d contexts modeled.", len(models), len(context_features))
 
+
+def _models_ht(models: Dict[str, Dict[str, Any]]) -> hl.Table:
+    """
+    Make a models Table from the fitted models.
+
+    :param models: Model of each modeled context, from :func:`_fit_logistic`, with
+        its ``features``.
+    :return: Table keyed by ``context`` (see :data:`MODELS_HT_SCHEMA`).
+    """
     return hl.Table.parallelize(
         [
             {
@@ -774,7 +826,7 @@ def fit_regional_mutation_rate_models(
         ],
         MODELS_HT_SCHEMA,
         key="context",
-    ).annotate_globals(ridge_penalty=float(ridge_penalty))
+    )
 
 
 def screen_regional_mutation_rate_features(
@@ -807,7 +859,7 @@ def screen_regional_mutation_rate_features(
     A fit that raises numpy's LinAlgError (a singular or non-finite Hessian) has a
     missing ``coef`` too, as in Gnocchi's screen, and a fit whose standard error
     can't be computed, or isn't finite, has a missing ``se`` and ``p_value``; both are
-    counted in a warning.
+    counted in a warning (:func:`_log_screen_fits`).
     A feature with a single value in a context's rows, or none, and a context with no
     rows or whose rows all have one label, have no row, and these are counted in a
     warning too. Feature values must be finite and labels 0 or 1, and no feature may
@@ -839,7 +891,50 @@ def screen_regional_mutation_rate_features(
     # still listed, so it is counted in the warning.
     used = hl.is_defined(ht.label) & hl.is_defined(ht.context) & hl.is_defined(ht.x)
     features = _check_training_rows(ht, used)
-    ht = ht.filter(used)
+    _check_features_listed_once(features)
+    rows = _collect_context_rows(ht.filter(used))
+    results, failed = [], []
+    for context, context_features in features.items():
+        r = rows.get(context)
+        for i, feature in enumerate(context_features):
+            screened = (
+                _screen_feature(r.label, r.x[:, i], max_iter, tol, unpenalized_method)
+                if r
+                else None
+            )
+            if screened is None:
+                continue
+            result, fit_failed = screened
+            results.append({"context": context, "feature": feature, **result})
+            if fit_failed:
+                failed.append(f"{context}|{feature}")
+    _log_screen_fits(features, results, failed)
+
+    return hl.Table.parallelize(
+        results,
+        hl.tstruct(
+            context=hl.tstr,
+            feature=hl.tstr,
+            coef=hl.tfloat64,
+            se=hl.tfloat64,
+            p_value=hl.tfloat64,
+            n=hl.tint32,
+            n_mutated=hl.tint32,
+            converged=hl.tbool,
+        ),
+        key=["context", "feature"],
+    ).annotate_globals(
+        features=hl.literal(features, hl.tdict(hl.tstr, hl.tarray(hl.tstr)))
+    )
+
+
+def _check_features_listed_once(features: Dict[str, List[str]]) -> None:
+    """
+    Check that no context lists a feature more than once.
+
+    :param features: Features of each context.
+    :return: None.
+    """
     repeated = {
         c: sorted({f for f in fs if fs.count(f) > 1}) for c, fs in features.items()
     }
@@ -850,64 +945,90 @@ def screen_regional_mutation_rate_features(
             f" twice: {repeated}."
         )
 
-    rows = _collect_context_rows(ht)
-    results, no_fit, not_converged, failed = [], [], [], []
-    for context, context_features in features.items():
-        r = rows.get(context)
-        for i, feature in enumerate(context_features):
-            pair = f"{context}|{feature}"
-            # NaN is a missing value here: the defined values are all finite.
-            defined = ~np.isnan(r.x[:, i]) if r else None
-            model = (
-                _fit_logistic(
-                    r.label[defined],
-                    r.x[defined][:, [i]],
-                    0.0,
-                    max_iter,
-                    tol,
-                    unpenalized_method,
-                    check_separation=False,
-                )
-                if r
-                else None
-            )
-            if model is None:
-                no_fit.append(pair)
-                continue
-            se = p_value = None
-            if "error" in model:
-                failed.append(pair)
-            elif model["converged"]:
-                se, p_value = _wald_test(model["result"])
-                if se is None:
-                    failed.append(pair)
-            else:
-                not_converged.append(pair)
-            results.append(
-                {
-                    "context": context,
-                    "feature": feature,
-                    # A fit that didn't converge stopped short of its estimate.
-                    "coef": (
-                        model["coefs"][0]
-                        if "coefs" in model and model["converged"]
-                        else None
-                    ),
-                    "se": se,
-                    "p_value": p_value,
-                    "n": model["n"],
-                    "n_mutated": model["n_mutated"],
-                    "converged": model.get("converged", False),
-                }
-            )
-    n_pairs = sum(len(fs) for fs in features.values())
+
+def _screen_feature(
+    y: np.ndarray,
+    x: np.ndarray,
+    max_iter: Optional[int],
+    tol: Optional[float],
+    unpenalized_method: str,
+) -> Optional[Tuple[Dict[str, Any], bool]]:
+    """
+    Fit the label on one feature, where it is defined, and test its coefficient.
+
+    :param y: 0/1 labels.
+    :param x: The feature's values, one per label, NaN where missing.
+    :param max_iter: Maximum number of iterations, or None for the fit's default.
+    :param tol: Convergence tolerance, or None for the fit's default.
+    :param unpenalized_method: statsmodels fit.
+    :return: The feature's ``coef``, ``se``, and ``p_value`` (all None if the fit
+        raised or didn't converge, since it stopped short of its estimate, and
+        ``se`` and ``p_value`` None if the standard error can't be computed), the
+        ``n`` rows fit, ``n_mutated``, and ``converged``, with whether the fit
+        raised LinAlgError or gave no standard error; or None when those rows have
+        one label or the feature doesn't vary.
+    """
+    # NaN is a missing value here: the defined values are all finite.
+    defined = ~np.isnan(x)
+    y, x = y[defined], x[defined]
+    model = _fit_logistic(
+        y,
+        x[:, None],
+        0.0,
+        max_iter,
+        tol,
+        unpenalized_method,
+        check_separation=False,
+    )
+    if model is None:
+        return None
+    coef = se = p_value = None
+    failed = "error" in model
+    if not failed and model["converged"]:
+        coef = model["coefs"][0]
+        se, p_value = _wald_test(model["result"])
+        failed = se is None
+
+    return (
+        {
+            "coef": coef,
+            "se": se,
+            "p_value": p_value,
+            "n": model["n"],
+            "n_mutated": model["n_mutated"],
+            "converged": model.get("converged", False),
+        },
+        failed,
+    )
+
+
+def _log_screen_fits(
+    features: Dict[str, List[str]], results: List[Dict[str, Any]], failed: List[str]
+) -> None:
+    """
+    Warn about the screen's (context, feature) pairs with no fit, or no p-value.
+
+    :param features: Features of each context that were to be screened.
+    :param results: One row per screen fit, from
+        :func:`screen_regional_mutation_rate_features`.
+    :param failed: The "context|feature" pairs whose fit raised LinAlgError or gave
+        no standard error.
+    :return: None.
+    """
+    fit = {(r["context"], r["feature"]) for r in results}
+    no_fit = [f"{c}|{f}" for c, fs in features.items() for f in fs if (c, f) not in fit]
+    not_converged = [
+        f"{r['context']}|{r['feature']}"
+        for r in results
+        if not r["converged"] and f"{r['context']}|{r['feature']}" not in failed
+    ]
     if no_fit:
         logger.warning(
             "%d of %d (context, feature) pairs have no screen fit, so no row: the"
             " feature has a single value or none in the context's rows, or those rows"
             " all have one label: %s.",
             len(no_fit),
-            n_pairs,
+            sum(len(fs) for fs in features.values()),
             ", ".join(sorted(no_fit)),
         )
     if not_converged:
@@ -927,23 +1048,6 @@ def screen_regional_mutation_rate_features(
             len(results),
             ", ".join(sorted(failed)),
         )
-
-    return hl.Table.parallelize(
-        results,
-        hl.tstruct(
-            context=hl.tstr,
-            feature=hl.tstr,
-            coef=hl.tfloat64,
-            se=hl.tfloat64,
-            p_value=hl.tfloat64,
-            n=hl.tint32,
-            n_mutated=hl.tint32,
-            converged=hl.tbool,
-        ),
-        key=["context", "feature"],
-    ).annotate_globals(
-        features=hl.literal(features, hl.tdict(hl.tstr, hl.tarray(hl.tstr)))
-    )
 
 
 def tune_regional_mutation_rate_penalty(
@@ -970,7 +1074,8 @@ def tune_regional_mutation_rate_penalty(
     no held-out rows, which aren't fit. A context and fold whose fit raises numpy's
     LinAlgError (a singular or non-finite Hessian) at any penalty is left out at every
     penalty, with a warning, so each penalty is still scored on the same contexts and
-    folds. Feature values must be finite: a NaN or infinite value raises an error.
+    folds (:func:`_log_tuning_fits`). Feature values must be finite: a NaN or
+    infinite value raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`, with a ``fold``.
@@ -1005,8 +1110,7 @@ def tune_regional_mutation_rate_penalty(
     folds = sorted({f for r in rows.values() for f in r.fold if f is not None})
     penalties = sorted({float(p) for p in penalties})
 
-    results, no_model, no_test, failed, not_converged = [], [], [], [], []
-    n_models = 0
+    results, no_model, no_test, failed = [], [], [], []
     for context in context_features:
         r = rows.get(context)
         for fold in folds:
@@ -1039,9 +1143,6 @@ def tune_regional_mutation_rate_penalty(
                 failed.append(f"{context} ({fold}; {'; '.join(errors)})")
                 continue
             for penalty, model in models.items():
-                n_models += 1
-                if not model["converged"]:
-                    not_converged.append(penalty)
                 results.append(
                     {
                         "penalty": penalty,
@@ -1052,6 +1153,41 @@ def tune_regional_mutation_rate_penalty(
                         "converged": model["converged"],
                     }
                 )
+    _log_tuning_fits(folds, no_model, no_test, failed, results)
+
+    return hl.Table.parallelize(
+        results,
+        hl.tstruct(
+            penalty=hl.tfloat64,
+            context=hl.tstr,
+            fold=hl.tstr,
+            n_test=hl.tint64,
+            log_loss=hl.tfloat64,
+            converged=hl.tbool,
+        ),
+        key=["penalty", "context", "fold"],
+    )
+
+
+def _log_tuning_fits(
+    folds: List[str],
+    no_model: List[Tuple[str, str]],
+    no_test: List[Tuple[str, str]],
+    failed: List[str],
+    results: List[Dict[str, Any]],
+) -> None:
+    """
+    Warn about the contexts and folds left out of the tuning, and fits not converged.
+
+    :param folds: Folds of the training rows.
+    :param no_model: (context, fold) pairs with no tuning model.
+    :param no_test: (context, fold) pairs with no held-out rows.
+    :param failed: Contexts and folds with a fit that raised LinAlgError, with the
+        errors.
+    :param results: One row per tuning fit, from
+        :func:`tune_regional_mutation_rate_penalty`.
+    :return: None.
+    """
     if not folds:
         logger.warning(
             "The training rows have no fold, so no rows are held out to score the"
@@ -1083,27 +1219,15 @@ def tune_regional_mutation_rate_penalty(
             " singular or non-finite Hessian), and are left out at every penalty: %s.",
             ", ".join(failed),
         )
+    not_converged = [r["penalty"] for r in results if not r["converged"]]
     if not_converged:
         logger.warning(
             "%d of %d tuning models (one per penalty, fold, and context) did not"
             " converge, at penalties %s; they are still scored.",
             len(not_converged),
-            n_models,
+            len(results),
             sorted(set(not_converged)),
         )
-
-    return hl.Table.parallelize(
-        results,
-        hl.tstruct(
-            penalty=hl.tfloat64,
-            context=hl.tstr,
-            fold=hl.tstr,
-            n_test=hl.tint64,
-            log_loss=hl.tfloat64,
-            converged=hl.tbool,
-        ),
-        key=["penalty", "context", "fold"],
-    )
 
 
 def choose_regional_mutation_rate_penalty(
@@ -1127,9 +1251,10 @@ def choose_regional_mutation_rate_penalty(
     not converge either, so :func:`regional_mutation_rate_expr` would skip its model
     by default, and leaving out only that context and fold would let the others
     choose such a penalty for it. If every penalty has one, they are all compared,
-    with a warning. A warning is also logged when the chosen penalty is at either end
-    of those compared, since the best one may then lie outside them (except below a
-    penalty of 0); a skipped penalty beyond it doesn't count.
+    with a warning (:func:`_penalties_to_compare`). A warning is also logged when
+    the chosen penalty is at either end of those compared, since the best one may
+    then lie outside them (except below a penalty of 0); a skipped penalty beyond it
+    doesn't count.
 
     Each tuning fit is on the rows outside its fold, about half of them with two
     folds. The penalty is a total for each context's training rows (see
@@ -1138,7 +1263,8 @@ def choose_regional_mutation_rate_penalty(
 
     Each penalty must have one row per context and fold, with a log loss: a repeated
     row, e.g. from joining two tuning runs that share a penalty, or a missing log
-    loss raises an error, since it would add to or leave out of that penalty's sum.
+    loss raises an error, since it would add to or leave out of that penalty's sum
+    (:func:`_check_tuning_rows`).
 
     :param ht: Held-out log loss per penalty, with whether each fit converged
         (:func:`tune_regional_mutation_rate_penalty`).
@@ -1168,6 +1294,35 @@ def choose_regional_mutation_rate_penalty(
         )
         return float(default_penalty)
 
+    _check_tuning_rows(rows)
+    compared = _penalties_to_compare(rows)
+    loss = {p: rows[p].log_loss for p in compared}
+    # A skipped penalty's loss may not be finite, e.g. from a fitted probability of
+    # 0 or 1, so only the penalties compared are checked.
+    not_finite = [p for p in compared if not np.isfinite(loss[p])]
+    if not_finite:
+        raise ValueError(f"The held-out log loss isn't finite at {not_finite}.")
+    # min keeps the first of tied penalties, so the smallest.
+    penalty = min(compared, key=lambda p: loss[p])
+    # Nothing lies below a penalty of 0.
+    if len(compared) > 1 and (penalty == compared[-1] or 0 < penalty == compared[0]):
+        logger.warning(
+            "The chosen ridge penalty %s is at the end of those compared (%s).",
+            penalty,
+            compared,
+        )
+
+    return penalty
+
+
+def _check_tuning_rows(rows: Dict[float, hl.Struct]) -> None:
+    """
+    Check that every penalty was scored once on the same rows, with a log loss.
+
+    :param rows: Per penalty, its summed ``log_loss``, the ``scored`` (context, fold,
+        n_test) structs, ``n_rows``, and ``n_missing_loss``.
+    :return: None.
+    """
     tried = sorted(rows)
     # The scored set holds each (context, fold, n_test) once, so a repeated row
     # would pass the comparison below while adding to its penalty's sum.
@@ -1191,7 +1346,19 @@ def choose_regional_mutation_rate_penalty(
             "The ridge penalties weren't all scored on the same contexts, folds, and"
             " numbers of held-out rows, so their summed losses can't be compared."
         )
-    # A fit that didn't converge was scored wherever its steps stopped.
+
+
+def _penalties_to_compare(rows: Dict[float, hl.Struct]) -> List[float]:
+    """
+    Get the penalties whose tuning fits all converged, or every penalty if none.
+
+    A fit that didn't converge was scored wherever its steps stopped. The penalties
+    with one are logged in a warning.
+
+    :param rows: Per penalty, its ``n_not_converged`` tuning fits.
+    :return: The penalties to compare, in increasing order.
+    """
+    tried = sorted(rows)
     not_converged = {
         p: rows[p].n_not_converged for p in tried if rows[p].n_not_converged
     }
@@ -1207,23 +1374,8 @@ def choose_regional_mutation_rate_penalty(
                 else "every penalty has one, so they are all compared"
             ),
         )
-    # A skipped penalty's loss may not be finite, e.g. from a fitted probability of
-    # 0 or 1, so only the penalties compared are checked.
-    loss = {p: rows[p].log_loss for p in compared}
-    not_finite = [p for p in compared if not np.isfinite(loss[p])]
-    if not_finite:
-        raise ValueError(f"The held-out log loss isn't finite at {not_finite}.")
-    # min keeps the first of tied penalties, so the smallest.
-    penalty = min(compared, key=lambda p: loss[p])
-    # Nothing lies below a penalty of 0.
-    if len(compared) > 1 and (penalty == compared[-1] or 0 < penalty == compared[0]):
-        logger.warning(
-            "The chosen ridge penalty %s is at the end of those compared (%s).",
-            penalty,
-            compared,
-        )
 
-    return penalty
+    return compared
 
 
 def _model_rate_expr(
@@ -1308,6 +1460,36 @@ def regional_mutation_rate_expr(
         default, the rates of contexts missing a model feature are missing within the
         dict.
     """
+    models = _models_to_apply(models_ht, contexts, skip_non_converged)
+    if not models:
+        return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
+
+    def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:
+        rates = dict(zip([m.context for m in models], model_rates))
+        if missing_feature_rate is not None:
+            rates = {c: hl.or_else(r, missing_feature_rate) for c, r in rates.items()}
+
+        # A context without a model has no regional effect.
+        return hl.or_missing(
+            hl.any(*[hl.is_defined(r) for r in model_rates]),
+            hl.dict({c: rates.get(c, 1.0) for c in contexts}),
+        )
+
+    # Bind the models' rates so each is computed once per window.
+    return hl.bind(_rates, *[_model_rate_expr(features_expr, m) for m in models])
+
+
+def _models_to_apply(
+    models_ht: hl.Table, contexts: List[str], skip_non_converged: bool
+) -> List[hl.Struct]:
+    """
+    Collect the models of ``contexts`` to apply, warning about those not converged.
+
+    :param models_ht: Models Table (:func:`fit_regional_mutation_rate_models`).
+    :param contexts: Contexts to include in the rates.
+    :param skip_non_converged: Whether to leave out the models that didn't converge.
+    :return: The models to apply. When there are none, that is logged in a warning.
+    """
     models = [m for m in models_ht.collect() if m.context in contexts]
     non_converged = sorted(m.context for m in models if not m.converged)
     if non_converged:
@@ -1326,21 +1508,8 @@ def regional_mutation_rate_expr(
         logger.warning(
             "None of the contexts has a model to apply, so every rate is missing."
         )
-        return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
 
-    def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:
-        rates = dict(zip([m.context for m in models], model_rates))
-        if missing_feature_rate is not None:
-            rates = {c: hl.or_else(r, missing_feature_rate) for c, r in rates.items()}
-
-        # A context without a model has no regional effect.
-        return hl.or_missing(
-            hl.any(*[hl.is_defined(r) for r in model_rates]),
-            hl.dict({c: rates.get(c, 1.0) for c in contexts}),
-        )
-
-    # Bind the models' rates so each is computed once per window.
-    return hl.bind(_rates, *[_model_rate_expr(features_expr, m) for m in models])
+    return models
 
 
 def regional_mutation_rate_normalization_factors_agg_expr(

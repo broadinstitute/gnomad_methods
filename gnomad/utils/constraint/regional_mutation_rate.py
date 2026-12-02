@@ -415,23 +415,26 @@ def _fit_logistic(
     deviation (ddof=0). The fit is scikit-learn's Newton solver
     (:func:`_solve_logistic`).
 
-    Without a penalty and with ``check_separation``, whether the features separate
-    the labels, even in part, is checked by linear programming (:func:`_separates`).
-    If they do, the log loss has no minimum, and the solver can stop anywhere, even
-    without a warning, so the fit is reported not converged.
+    With ``check_separation``, whether the features separate the labels, even in
+    part, is checked by linear programming (:func:`_separates`). If they do, the log
+    loss has no minimum without a penalty, and the solver can stop anywhere, even
+    without a warning, so an unpenalized fit is reported not converged. A penalty
+    gives the loss a minimum, so a penalized fit converges, but only a penalty large
+    enough keeps the separating features' coefficients from being extreme; the
+    caller logs it.
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
     :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
     :param max_iter: Maximum number of Newton iterations.
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
-    :param check_separation: Whether to check a fit without a penalty for features
-        that separate the labels. Default is True.
+    :param check_separation: Whether to check for features that separate the
+        labels. Default is True.
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, whether the features separate the labels (``separated``: None
-        if that couldn't be checked, False if they don't or it wasn't checked, with
-        a penalty or without ``check_separation``) and the positions in ``keep`` of
+        if that couldn't be checked, False if they don't or it wasn't checked) and
+        the positions in ``keep`` of
         those in the separating direction found (``separating``), why scikit-learn
         finished the fit with L-BFGS (``fallback``, None if it didn't), and the
         number of rows with a fitted probability numerically 0 or 1
@@ -448,11 +451,7 @@ def _fit_logistic(
     intercept, coefs, converged, fallback = _solve_logistic(
         y, z, penalty, max_iter, tol
     )
-    separating = (
-        _separates(y, np.c_[np.ones(len(y)), z])
-        if penalty == 0 and check_separation
-        else []
-    )
+    separating = _separates(y, np.c_[np.ones(len(y)), z]) if check_separation else []
     p = _expit(intercept + z @ coefs)
 
     return {
@@ -463,7 +462,9 @@ def _fit_logistic(
         "coefs": coefs.tolist(),
         "n": len(y),
         "n_mutated": int(round(y.sum())),
-        "converged": converged and not separating,
+        # A penalty gives the loss a minimum, even when the features separate the
+        # labels.
+        "converged": converged and not (penalty == 0 and separating),
         "separated": None if separating is None else bool(separating),
         "separating": separating or [],
         "fallback": fallback,
@@ -630,15 +631,17 @@ def fit_regional_mutation_rate_models(
 
     ``ht`` is read twice, once to check its rows and once to collect them to the
     driver, so checkpoint it first if it is expensive to compute. Each context is fit
-    on the driver by scikit-learn's Newton solver (:func:`_fit_logistic`). Without a
-    penalty, features that separate the labels, even in part, leave the loss without
-    a minimum, so each unpenalized fit is checked for separation by linear
-    programming, as in R's detectseparation package, and marked not converged if its
-    features separate the labels; with a penalty the loss always has a minimum.
-    Contexts with no model, features left out because they are constant, fits that
-    don't converge, and, without a penalty, fitted probabilities numerically 0 or 1
-    (as R's glm.fit warns) are logged (:func:`_log_model_fits`). Feature values must
-    be finite and labels 0 or 1: anything else raises an error.
+    on the driver by scikit-learn's Newton solver (:func:`_fit_logistic`). Each fit
+    is checked for features that separate the labels, even in part, by linear
+    programming, as in R's detectseparation package. Without a penalty they leave the
+    loss without a minimum, so the fit is marked not converged. A penalty gives the
+    loss a minimum, so the fit converges, but only a penalty large enough keeps the
+    separating features' coefficients, and so the rates of the windows they single
+    out, from being extreme: such a fit is logged with a warning. Contexts with no
+    model, features left out because they are constant, fits that don't converge,
+    and fitted probabilities numerically 0 or 1 (as R's glm.fit warns) are logged
+    too (:func:`_log_model_fits`). Feature values must be finite and labels 0 or 1:
+    anything else raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
@@ -699,13 +702,23 @@ def _log_model_fits(
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)
-        if model["separated"]:
+        separating = ", ".join(model["features"][i] for i in model["separating"])
+        if model["separated"] and penalty:
+            logger.warning(
+                "%s: its features separate the labels, at least in part (the"
+                " separating direction found uses %s). The ridge penalty (%s) gives the"
+                " loss a minimum, but a small one can still leave extreme rates.",
+                context,
+                separating,
+                penalty,
+            )
+        elif model["separated"]:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
                 " labels, at least in part, so the loss has no minimum (the separating"
                 " direction found uses %s).",
                 context,
-                ", ".join(model["features"][i] for i in model["separating"]),
+                separating,
             )
         elif not model["converged"]:
             logger.warning(
@@ -731,7 +744,7 @@ def _log_model_fits(
                 "%s: whether its features separate the labels couldn't be checked.",
                 context,
             )
-        if model["n_saturated"] and not penalty:
+        if model["n_saturated"]:
             logger.warning(
                 "%s: %d training rows have a fitted probability numerically 0 or 1.",
                 context,
@@ -997,10 +1010,13 @@ def tune_regional_mutation_rate_penalty(
     context's rows (see :func:`fit_regional_mutation_rate_models`), so the one chosen
     from these fits applies as is to the fit on all the rows. Fits that don't converge
     are still scored; at a penalty of 0 that includes fits whose features separate
-    the labels, which the fit checks (see :func:`fit_regional_mutation_rate_models`).
-    Contexts and folds with no model, or with no held-out rows, aren't fit, and a fit
-    at a penalty of 0 whose separation check couldn't run is still scored. All four
-    are logged (:func:`_log_tuning_fits`). Feature values must be finite: a NaN or
+    the labels (see :func:`fit_regional_mutation_rate_models`). Separation depends
+    only on a context and fold's training rows, so it is checked once, at the
+    smallest penalty, and a context and fold whose features separate the labels is
+    logged, since a small penalty can still leave extreme rates there. Contexts and
+    folds with no model, or with no held-out rows, aren't fit, and a context and
+    fold whose separation check couldn't run is still scored. All of these are
+    logged (:func:`_log_tuning_fits`). Feature values must be finite: a NaN or
     infinite value raises an error.
 
     :param ht: Training Table from
@@ -1031,7 +1047,7 @@ def tune_regional_mutation_rate_penalty(
     rows = _collect_context_rows(ht, with_fold=True)
     folds = sorted({f for r in rows.values() for f in r.fold if f is not None})
 
-    results, no_model, no_test, unchecked = [], [], [], []
+    results, no_model, no_test, unchecked, separated = [], [], [], [], {}
     for context in context_features:
         r = rows.get(context)
         for fold in folds:
@@ -1047,11 +1063,22 @@ def tune_regional_mutation_rate_penalty(
                 no_test.append((context, fold))
                 continue
             for penalty in penalties:
+                # Separation doesn't depend on the penalty: check it once, at the
+                # smallest, which marks the fit not converged if that is 0.
+                first = penalty == penalties[0]
                 model = _fit_logistic(
-                    r.label[train], r.x[train], penalty, max_iter, tol
+                    r.label[train],
+                    r.x[train],
+                    penalty,
+                    max_iter,
+                    tol,
+                    check_separation=first,
                 )
-                if model["separated"] is None:
+                if first and model["separated"] is None:
                     unchecked.append((context, fold))
+                elif first and model["separated"]:
+                    kept = [context_features[context][i] for i in model["keep"]]
+                    separated[(context, fold)] = [kept[i] for i in model["separating"]]
                 results.append(
                     {
                         "penalty": penalty,
@@ -1062,7 +1089,7 @@ def tune_regional_mutation_rate_penalty(
                         "converged": model["converged"],
                     }
                 )
-    _log_tuning_fits(folds, no_model, no_test, unchecked, results)
+    _log_tuning_fits(folds, no_model, no_test, unchecked, separated, results)
 
     return hl.Table.parallelize(
         results,
@@ -1083,6 +1110,7 @@ def _log_tuning_fits(
     no_model: List[Tuple[str, str]],
     no_test: List[Tuple[str, str]],
     unchecked: List[Tuple[str, str]],
+    separated: Dict[Tuple[str, str], List[str]],
     results: List[Dict[str, Any]],
 ) -> None:
     """
@@ -1091,8 +1119,10 @@ def _log_tuning_fits(
     :param folds: Folds of the training rows.
     :param no_model: (context, fold) pairs with no tuning model.
     :param no_test: (context, fold) pairs with no held-out rows.
-    :param unchecked: (context, fold) pairs whose fit at a penalty of 0 couldn't be
-        checked for separation.
+    :param unchecked: (context, fold) pairs that couldn't be checked for
+        separation.
+    :param separated: Features in the separating direction found, for each (context,
+        fold) pair whose features separate the labels.
     :param results: One row per tuning fit, from
         :func:`tune_regional_mutation_rate_penalty`.
     :return: None.
@@ -1124,10 +1154,21 @@ def _log_tuning_fits(
         )
     if unchecked:
         logger.warning(
-            "Whether the features separate the labels couldn't be checked for the"
-            " unpenalized tuning fits of these contexts and folds, so they count as"
+            "Whether the features separate the labels couldn't be checked for these"
+            " contexts and folds, so their unpenalized tuning fits count as"
             " converged: %s.",
             ", ".join(f"{c} ({f})" for c, f in sorted(unchecked)),
+        )
+    if separated:
+        logger.warning(
+            "In these contexts and folds the features separate the labels, at least"
+            " in part, so a fit without a penalty doesn't converge, and a small penalty"
+            " can still leave extreme rates (the features of the separating direction"
+            " found): %s.",
+            "; ".join(
+                f"{c} ({f}: {', '.join(fs)})"
+                for (c, f), fs in sorted(separated.items())
+            ),
         )
     not_converged = [r["penalty"] for r in results if not r["converged"]]
     if not_converged:
@@ -1160,7 +1201,9 @@ def choose_regional_mutation_rate_penalty(
     that context and fold: the final fit of that context at that penalty would likely
     not converge either, so :func:`regional_mutation_rate_expr` would skip its model
     by default, and leaving out only that context and fold would let the others
-    choose such a penalty for it. If every penalty has one, they are all compared,
+    choose such a penalty for it. A small positive penalty isn't skipped, since its
+    fits converge, even on separated rows, where they can leave extreme rates; the
+    tuning logs the contexts and folds whose features separate the labels. If every penalty has one, they are all compared,
     with a warning (:func:`_penalties_to_compare`). A warning is also logged when
     the chosen penalty is at either end of those compared, since the best one may
     then lie outside them (except below a penalty of 0); a skipped penalty beyond it

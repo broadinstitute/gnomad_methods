@@ -167,19 +167,21 @@ def _log_loss(y: np.ndarray, p: np.ndarray) -> float:
 
 def _raise_on_n_rows(monkeypatch: pytest.MonkeyPatch, n_rows: int) -> None:
     """
-    Make statsmodels' ``fit_regularized`` raise LinAlgError on fits of ``n_rows`` rows.
+    Make statsmodels' fits raise LinAlgError on fits of ``n_rows`` rows.
 
+    Both ``fit_regularized`` and ``fit`` (used by ``"newton"``) are patched.
     statsmodels raises it on a singular or non-finite Hessian; the row count picks
     which fit does.
     """
-    original = sm.Logit.fit_regularized
+    for name in ["fit_regularized", "fit"]:
+        original = getattr(sm.Logit, name)
 
-    def fit_regularized(self, *args, **kwargs):
-        if self.exog.shape[0] == n_rows:
-            raise np.linalg.LinAlgError("Singular matrix")
-        return original(self, *args, **kwargs)
+        def fit(self, *args, _original=original, **kwargs):
+            if self.exog.shape[0] == n_rows:
+                raise np.linalg.LinAlgError("Singular matrix")
+            return _original(self, *args, **kwargs)
 
-    monkeypatch.setattr(sm.Logit, "fit_regularized", fit_regularized)
+        monkeypatch.setattr(sm.Logit, name, fit)
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list:
@@ -376,14 +378,16 @@ class TestFitRegionalMutationRateModels:
         self, caplog: pytest.LogCaptureFixture, method: str
     ) -> None:
         """
-        Test that exactly collinear features still fit, with the same predictions.
+        Test that collinear features fit with the same predictions, or are flagged.
 
-        ``c`` is a linear function of ``a``, so the Hessian is singular. With
-        ``newton``, statsmodels adds a ridge of 1e-10 to it and solves with
-        ``numpy.linalg.solve``. On these rows that converged on macOS but raised
-        LinAlgError in CI on Linux, which leaves the context without a model, with a
-        warning; on 2,000 rows like these 3 of 8 seeds didn't converge on macOS. A fit
-        predicts what the model without ``c`` does, to the precision of the method.
+        ``c`` is a linear function of ``a``, so the Hessian is singular, and which
+        outcome a fit gets depends on rounding, so on the row order and the platform's
+        linear algebra library. On 300 random orders of these rows on macOS, 10
+        ``fit_regularized`` and 16 ``newton`` fits raised LinAlgError, which leaves
+        the context without a model, with a warning, and 32 ``newton`` fits didn't
+        converge, also with a warning; in the order Hail collects them, ``newton``
+        converged on macOS and raised in CI on Linux. A fit that converges predicts
+        what the model without ``c`` does, to the precision of the method.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
         with caplog.at_level(logging.WARNING):
@@ -393,12 +397,15 @@ class TestFitRegionalMutationRateModels:
                     unpenalized_method=method,
                 )
             )
-        if method == "newton" and "AAA" not in collinear:
+        if "AAA" not in collinear:
             assert any(
                 "raised LinAlgError" in m and "AAA" in m for m in _warnings(caplog)
             )
             return
         model = collinear["AAA"]
+        if method == "newton" and not model.converged:
+            assert any("AAA did not converge" in m for m in _warnings(caplog))
+            return
         without_c = _models(
             fit_regional_mutation_rate_models(
                 _prepared(rows, {"AAA": ["a", "b"]}), unpenalized_method=method
@@ -418,7 +425,7 @@ class TestFitRegionalMutationRateModels:
             pytest.param(
                 "newton",
                 marks=pytest.mark.xfail(
-                    strict=True,
+                    strict=False,
                     reason="statsmodels' Newton adds only an absolute ridge of 1e-10 to"
                     " a nearly singular Hessian, so its steps keep moving along the"
                     " near-null direction.",
@@ -431,8 +438,8 @@ class TestFitRegionalMutationRateModels:
         Test that a feature duplicated up to tiny noise still converges.
 
         ``b`` is ``a`` plus noise with sd 1e-6, so the Hessian is nearly singular.
-        The Hail fit, which counts singular values below 1e-10 of the largest as 0,
-        converges in 5 steps, and so does SLSQP.
+        SLSQP converges. statsmodels' Newton doesn't (expected to fail), but if a
+        statsmodels release fixes that, the test passes without failing the run.
         """
         rng = np.random.default_rng(0)
         a, c = rng.normal(size=5000), rng.normal(size=5000)
@@ -489,8 +496,12 @@ class TestFitRegionalMutationRateModels:
         )["AAA"]
         assert model.converged
 
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
     def test_fit_that_raises_has_no_model(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        method: str,
     ) -> None:
         """
         Test that a context whose fit raises LinAlgError gets no model, with a warning.
@@ -502,7 +513,9 @@ class TestFitRegionalMutationRateModels:
         _raise_on_n_rows(monkeypatch, 1500)
         with caplog.at_level(logging.WARNING):
             models = _models(
-                fit_regional_mutation_rate_models(_prepared(rows, ["a", "b"]))
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, ["a", "b"]), unpenalized_method=method
+                )
             )
         assert sorted(models) == ["AAA"]
         assert any(
@@ -613,6 +626,33 @@ class TestFitRegionalMutationRateModels:
         assert model.n_mutated + model.n_background == len(rows) - 15
         assert model.n_mutated == sum(r["y"] for r in rows[15:])
 
+    def test_rows_missing_the_context_are_dropped(self) -> None:
+        """Test that with one feature list, rows missing the context aren't used."""
+        rows = _training_rows()
+        for r in rows[:100]:
+            r["context"] = None
+        models = _models(fit_regional_mutation_rate_models(_prepared(rows, ["a", "b"])))
+        assert sorted(models) == ["AAA"]
+        assert models["AAA"].n_mutated + models["AAA"].n_background == len(rows) - 100
+
+    def test_context_without_complete_rows_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that one feature list logs a context whose rows all miss a feature.
+
+        It has no complete rows, so no model, as with a feature list per context.
+        """
+        rows = _training_rows() + [
+            {**r, "a": None} for r in _training_rows(n=200, seed=1, context="ACG")
+        ]
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            models = _models(
+                fit_regional_mutation_rate_models(_prepared(rows, ["a", "b"]))
+            )
+        assert sorted(models) == ["AAA"]
+        assert any("No model for ACG" in r.getMessage() for r in caplog.records)
+
     @pytest.mark.parametrize(
         "case", ["no_mutated", "no_background", "no_varying_feature"]
     )
@@ -628,16 +668,41 @@ class TestFitRegionalMutationRateModels:
         ht = fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
         assert ht.count() == 0
 
-    def test_not_converged(self, caplog: pytest.LogCaptureFixture) -> None:
+    @pytest.mark.parametrize("method", ["fit_regularized", "newton"])
+    def test_not_converged(self, caplog: pytest.LogCaptureFixture, method: str) -> None:
         """Test that a fit stopped at ``max_iter`` is flagged and logged."""
         with caplog.at_level(logging.WARNING):
             model = _models(
                 fit_regional_mutation_rate_models(
-                    _prepared(_training_rows(), {"AAA": ["a", "b"]}), max_iter=1
+                    _prepared(_training_rows(), {"AAA": ["a", "b"]}),
+                    max_iter=1,
+                    unpenalized_method=method,
                 )
             )["AAA"]
         assert not model.converged
         assert any("AAA did not converge" in m for m in _warnings(caplog))
+
+    @pytest.mark.parametrize(
+        "method, tol", [("fit_regularized", 1e-3), ("newton", 1.0)]
+    )
+    def test_tol(self, method: str, tol: float) -> None:
+        """
+        Test that ``tol`` sets when each fit stops.
+
+        With a loose tolerance, SLSQP's accuracy or Newton's largest coefficient
+        change, the fit stops early and reports converged, with a gradient of about
+        0.01 rather than 0.
+        """
+        rows = _training_rows()
+        model = _models(
+            fit_regional_mutation_rate_models(
+                _prepared(rows, {"AAA": ["a", "b"]}),
+                tol=tol,
+                unpenalized_method=method,
+            )
+        )["AAA"]
+        assert model.converged
+        assert np.abs(self._gradient(rows, model)).max() > 1e-3
 
     def test_one_feature_list(self) -> None:
         """

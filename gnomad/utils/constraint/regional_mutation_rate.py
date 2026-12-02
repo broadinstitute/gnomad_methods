@@ -71,8 +71,9 @@ _UNPENALIZED_METHODS = ("fit_regularized", "newton")
 statsmodels fits available for the models.
 
 ``"fit_regularized"`` is the call Gnocchi made, ``Logit.fit_regularized(method="l1",
-alpha=0)``: an L1 fit with no penalty, by SciPy's SLSQP, so the maximum likelihood
-fit. ``"newton"`` is ``Logit.fit(method="newton")``. See :func:`_fit_logistic`.
+alpha=0)``: an L1 fit with no penalty, by SciPy's SLSQP, so close to the maximum
+likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
+:func:`_fit_logistic`.
 """
 
 _MAX_ITER = 50
@@ -151,7 +152,7 @@ def _complete_training_rows(
     ht: hl.Table, fields: List[str]
 ) -> Tuple[hl.Table, Dict[str, List[str]]]:
     """
-    Check a prepared training Table and drop the rows with a missing label or feature.
+    Check a prepared training Table and drop rows missing a context, label, or feature.
 
     NaN counts as defined in Hail, and one NaN or infinite feature value would make
     its context's model NaN, so the remaining rows' features must all be finite, and
@@ -161,7 +162,8 @@ def _complete_training_rows(
     :param fields: Row fields ``ht`` must have.
     :return: ``ht`` without incomplete rows, and the features of each context, from
         its ``features`` global. With one list for every context, the contexts are
-        those of the remaining rows.
+        those of every row, so a context none of whose rows is complete is still
+        listed, and gets no model.
     """
     missing = [f for f in fields if f not in ht.row]
     if "features" not in ht.globals:
@@ -171,31 +173,41 @@ def _complete_training_rows(
             f"The training Table has no {', '.join(missing)}. Prepare it with"
             " prepare_regional_mutation_rate_training_ht."
         )
-    ht = ht.filter(
-        hl.is_defined(ht.label) & hl.is_defined(ht.x) & hl.all(hl.is_defined, ht.x)
+    complete = (
+        hl.is_defined(ht.label)
+        & hl.is_defined(ht.context)
+        & hl.is_defined(ht.x)
+        & hl.all(hl.is_defined, ht.x)
     )
-
     rows = ht.aggregate(
         hl.struct(
-            n_not_finite=hl.agg.count_where(~hl.all(hl.is_finite, ht.x)),
-            # NaN, like any other label but 0 or 1, is counted here.
-            n_bad_label=hl.agg.count_where((ht.label != 0) & (ht.label != 1)),
             contexts=hl.agg.collect_as_set(ht.context),
+            complete=hl.agg.filter(
+                complete,
+                hl.struct(
+                    n_not_finite=hl.agg.count_where(~hl.all(hl.is_finite, ht.x)),
+                    # NaN, like any other label but 0 or 1, is counted here.
+                    n_bad_label=hl.agg.count_where((ht.label != 0) & (ht.label != 1)),
+                ),
+            ),
         )
     )
-    if rows.n_not_finite:
+    ht = ht.filter(complete)
+    checks = rows.complete
+    if checks.n_not_finite:
         raise ValueError(
-            f"{rows.n_not_finite} training rows have a NaN or infinite feature value."
+            f"{checks.n_not_finite} training rows have a NaN or infinite feature value."
             " Make those values missing, or remove the rows."
         )
-    if rows.n_bad_label:
+    if checks.n_bad_label:
         raise ValueError(
-            f"{rows.n_bad_label} training rows have a label other than 0 or 1."
+            f"{checks.n_bad_label} training rows have a label other than 0 or 1."
         )
 
     features = hl.eval(ht.features)
     if isinstance(features, list):
-        # With one list for every context, model each context the rows have.
+        # With one list for every context, model each context the rows have,
+        # including any whose rows are all incomplete, so it is logged.
         features = {c: features for c in sorted(rows.contexts - {None})}
 
     return ht, {c: list(f) for c, f in features.items()}
@@ -218,7 +230,7 @@ def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
     The rows are gathered in one pass, grouped by context. gnomad-constraint's
     training Table has about 440,000 rows of 53 features, about 190 MB as float64.
 
-    :param ht: Training rows with ``label``, ``context``, and ``x``.
+    :param ht: Training rows with ``label``, ``context``, and ``x``, all defined.
     :return: Dictionary of context to a struct with ``label`` (float array) and ``x``
         (float matrix, NaN for a missing value).
     """
@@ -227,8 +239,6 @@ def _collect_context_rows(ht: hl.Table) -> Dict[str, hl.Struct]:
     )
     contexts = {}
     for context, context_rows in rows.items():
-        if context is None:
-            continue
         columns = list(zip(*context_rows))
         n = len(context_rows)
         contexts[context] = hl.Struct(
@@ -285,7 +295,9 @@ def _fit_logistic(
 
     - ``"fit_regularized"``, the call Gnocchi made for its screen and models:
       ``Logit.fit_regularized(method="l1", alpha=0)``, an L1 fit with no penalty by
-      SciPy's SLSQP, so the maximum likelihood fit. See Gnocchi's `screen
+      SciPy's SLSQP. It stops when a step changes the loss by less than its
+      accuracy, at a gradient of about 1e-6, so it is close to, but not exactly, the
+      maximum likelihood fit. See Gnocchi's `screen
       <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L49>`_
       and Ruchit Panchal's `refit of the models
       <https://github.com/Ruchit10/gene_deserts/blob/ce4fedb8e09c91857b1334749cdf80b17ddfaa76/regional_corrections/generate_context_models.py#L262>`_;
@@ -295,15 +307,19 @@ def _fit_logistic(
       Gnocchi used. It reports converged whenever SLSQP stops normally, also when the
       features separate the labels and the loss has no minimum.
     - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
-      changes no coefficient by more than ``tol`` (default 1e-8) within ``max_iter``
-      steps (default 50), which a fit whose features separate the labels doesn't do.
-      It has no step halving, so from the label rate's intercept its first step can
-      overshoot to a singular Hessian, which raises numpy's LinAlgError, and
-      statsmodels adds only an absolute ridge of 1e-10 to the Hessian, so nearly
-      collinear features can keep it from converging. On exactly collinear features
-      it converges or raises LinAlgError, so the fit is left out, depending on
-      rounding in the platform's linear algebra library: it converged on macOS and
-      raised in CI on Linux.
+      changes no coefficient by more than ``tol`` (default 1e-8) before it has taken
+      ``max_iter`` steps (default 50); statsmodels reports a fit that takes all
+      ``max_iter`` steps as not converged. A fit whose features separate the labels
+      doesn't converge. It has no step halving, and statsmodels adds only an
+      absolute ridge of 1e-10 to the Hessian, so nearly collinear features can keep
+      it from converging.
+
+    After either fit, statsmodels also inverts the Hessian for standard errors, which
+    the models don't use. On exactly collinear features that can fail, depending on
+    rounding in the platform's linear algebra library and so on the row order, and
+    raise numpy's LinAlgError, so the fit is left out even when it worked: on 300
+    random orders of 2,000 such rows on macOS, 10 ``"fit_regularized"`` and 16
+    ``"newton"`` fits raised, and 32 more ``"newton"`` fits didn't converge.
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
@@ -316,10 +332,10 @@ def _fit_logistic(
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, the number of rows with a fitted probability numerically 0 or
-        1 (``n_saturated``), and statsmodels' results (``result``); only ``keep``, ``n``, ``n_mutated``, and ``error``,
-        the message, when the fit raised numpy's LinAlgError (a singular or
-        non-finite Hessian); or None when the rows have one label or no feature
-        varies.
+        1 (``n_saturated``), and statsmodels' results (``result``); only ``keep``,
+        ``n``, ``n_mutated``, and ``error``, the message, when the fit raised numpy's
+        LinAlgError (a singular or non-finite Hessian); or None when the rows have
+        one label or no feature varies.
     """
     keep = _varying_features(y, x)
     if keep is None:
@@ -339,7 +355,8 @@ def _fit_logistic(
                 y, exog, max_iter, tol, unpenalized_method
             )
         except np.linalg.LinAlgError as error:
-            # A singular or non-finite Hessian. The callers leave the fit out, as
+            # A singular or non-finite Hessian, usually when statsmodels inverts it
+            # for standard errors after the fit. The callers leave the fit out, as
             # Gnocchi's screen and Ruchit's refits did.
             return {"keep": keep, "n": n, "n_mutated": n_mutated, "error": str(error)}
     p = _expit(beta[0] + z @ beta[1:])
@@ -408,23 +425,26 @@ def fit_regional_mutation_rate_models(
     """
     Fit a logistic regional mutation rate model for each context.
 
-    For each context, rows missing the label or any of its features are dropped, and
-    features with a single value in the remaining rows are left out, since they carry
-    no information and can't be standardized. The features are standardized with
-    their mean and standard deviation (ddof=0), and the fit minimizes the mean log
-    loss. A site's linear predictor is ``intercept + sum(coefs * (x - mean) / sd)``.
+    Rows missing the context, the label, or any of the features are dropped, and in
+    each context, features with a single value in the remaining rows are left out,
+    since they carry no information and can't be standardized. The features are
+    standardized with their mean and standard deviation (ddof=0), and the fit
+    minimizes the mean log loss. A site's linear predictor is
+    ``intercept + sum(coefs * (x - mean) / sd)``.
 
-    The rows are collected to the driver in one pass and each context is fit there by
-    statsmodels (:func:`_fit_logistic`), by default with Gnocchi's
+    ``ht`` is read twice, once to check its rows and once to collect them to the
+    driver, so checkpoint it first if it is expensive to compute. Each context is fit
+    on the driver by statsmodels (:func:`_fit_logistic`), by default with Gnocchi's
     ``Logit.fit_regularized(method="l1", alpha=0)``. Features that separate the
     labels, even in part, leave the loss without a minimum. ``"newton"`` then doesn't
     converge, but ``"fit_regularized"`` reports converged wherever SLSQP stops, so
     only the warning about fitted probabilities numerically 0 or 1 can point to it;
-    that warning is logged, as R's glm.fit warns, without changing ``converged``. ``"newton"`` may also not converge on collinear or nearly
-    collinear features, though its predictions are right. A fit that raises numpy's
-    LinAlgError (a singular or non-finite Hessian) leaves its context without a
-    model, as Ruchit's refits did. Contexts with no model, features left out because
-    they are constant, fits that raise, and fits that don't converge are logged.
+    that warning is logged, as R's glm.fit warns, without changing ``converged``.
+    ``"newton"`` may also not converge on collinear or nearly collinear features,
+    though its predictions are right. A fit that raises numpy's LinAlgError (a
+    singular or non-finite Hessian) leaves its context without a model, as Ruchit's
+    refits did. Contexts with no model, features left out because they are constant,
+    fits that raise, and fits that don't converge are logged.
     Feature values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
@@ -455,12 +475,16 @@ def fit_regional_mutation_rate_models(
         )
         if model is None:
             logger.info(
-                "No model for %s: no rows of one label, or no feature varies.", context
+                "No model for %s: no complete rows of one label, or no feature"
+                " varies.",
+                context,
             )
             continue
         if "error" in model:
             failed.append(f"{context} ({model['error']})")
             continue
+        # statsmodels' results hold a copy of the context's rows; they aren't needed.
+        del model["result"]
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)

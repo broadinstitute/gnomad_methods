@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
+import scipy.optimize
 import statsmodels.api as sm
 from sklearn.linear_model import LogisticRegression
 
@@ -83,13 +84,22 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
 
+_SEPARATION_MARGIN = 1e-6
+"""
+Margin above which a row counts as separated in :func:`_separates`.
+
+The margins are on the standardized features, with each coefficient in [-1, 1]:
+separated rows get margins of about 1, and the rest are 0 to rounding.
+"""
+
 _UNPENALIZED_METHODS = ("fit_regularized", "newton")
 """
 statsmodels fits available for unpenalized models and the feature screen.
 
 ``"fit_regularized"`` is the call Gnocchi made, ``Logit.fit_regularized(method="l1",
-alpha=0)``: an L1 fit with no penalty, by SciPy's SLSQP, so the maximum likelihood
-fit. ``"newton"`` is ``Logit.fit(method="newton")``. See :func:`_fit_logistic`.
+alpha=0)``: an L1 fit with no penalty, by SciPy's SLSQP, so close to the maximum
+likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
+:func:`_fit_logistic`.
 """
 
 _MAX_ITER = 50
@@ -195,43 +205,52 @@ def _check_training_fields(ht: hl.Table, fields: List[str]) -> None:
         )
 
 
-def _check_training_rows(ht: hl.Table) -> Dict[str, List[str]]:
+def _check_training_rows(
+    ht: hl.Table, used: Optional[hl.expr.BooleanExpression] = None
+) -> Dict[str, List[str]]:
     """
-    Check the rows' labels and defined features, and get each context's features.
+    Check the labels and features of the rows used, and get each context's features.
 
     NaN counts as defined in Hail, and one NaN or infinite feature value would make
-    its context's model NaN, so the rows' defined features must all be finite, and
-    their labels 0 or 1. Each row is counted once, however many of its features are
-    bad.
+    its context's model NaN, so the defined features of the rows used must all be
+    finite, and their labels 0 or 1. Each row is counted once, however many of its
+    features are bad.
 
     :param ht: Training rows with ``label``, ``context``, and ``x``, and a
         ``features`` global (:func:`prepare_regional_mutation_rate_training_ht`).
+    :param used: Which rows are used, or None for every row. Only those are
+        checked, but the contexts come from every row. Default is None.
     :return: The features of each context, from the ``features`` global. With one
-        list for every context, the contexts are those of the rows.
+        list for every context, the contexts are those of every row, so a context
+        none of whose rows is used is still listed, and gets no model.
     """
+    checks = hl.struct(
+        n_not_finite=hl.agg.count_where(
+            hl.any(lambda v: hl.is_defined(v) & ~hl.is_finite(v), ht.x)
+        ),
+        # NaN, like any other label but 0 or 1, is counted here.
+        n_bad_label=hl.agg.count_where((ht.label != 0) & (ht.label != 1)),
+    )
     rows = ht.aggregate(
         hl.struct(
-            n_not_finite=hl.agg.count_where(
-                hl.any(lambda v: hl.is_defined(v) & ~hl.is_finite(v), ht.x)
-            ),
-            # NaN, like any other label but 0 or 1, is counted here.
-            n_bad_label=hl.agg.count_where((ht.label != 0) & (ht.label != 1)),
             contexts=hl.agg.collect_as_set(ht.context),
+            checks=checks if used is None else hl.agg.filter(used, checks),
         )
     )
-    if rows.n_not_finite:
+    if rows.checks.n_not_finite:
         raise ValueError(
-            f"{rows.n_not_finite} training rows have a NaN or infinite feature value."
-            " Make those values missing, or remove the rows."
+            f"{rows.checks.n_not_finite} training rows have a NaN or infinite feature"
+            " value. Make those values missing, or remove the rows."
         )
-    if rows.n_bad_label:
+    if rows.checks.n_bad_label:
         raise ValueError(
-            f"{rows.n_bad_label} training rows have a label other than 0 or 1."
+            f"{rows.checks.n_bad_label} training rows have a label other than 0 or 1."
         )
 
     features = hl.eval(ht.features)
     if isinstance(features, list):
-        # With one list for every context, use each context the rows have.
+        # With one list for every context, use each context the rows have,
+        # including any whose rows are all left out, so it is logged.
         features = {c: features for c in sorted(rows.contexts - {None})}
 
     return {c: list(f) for c, f in features.items()}
@@ -241,7 +260,7 @@ def _complete_training_rows(
     ht: hl.Table, fields: List[str]
 ) -> Tuple[hl.Table, Dict[str, List[str]]]:
     """
-    Check a prepared training Table and drop the rows with a missing label or feature.
+    Check a prepared training Table and drop rows missing a context, label, or feature.
 
     The remaining rows' features must all be finite, and their labels 0 or 1
     (:func:`_check_training_rows`).
@@ -250,14 +269,19 @@ def _complete_training_rows(
     :param fields: Row fields ``ht`` must have.
     :return: ``ht`` without incomplete rows, and the features of each context, from
         its ``features`` global. With one list for every context, the contexts are
-        those of the remaining rows.
+        those of every row, so a context none of whose rows is complete is still
+        listed, and gets no model.
     """
     _check_training_fields(ht, fields)
-    ht = ht.filter(
-        hl.is_defined(ht.label) & hl.is_defined(ht.x) & hl.all(hl.is_defined, ht.x)
+    complete = (
+        hl.is_defined(ht.label)
+        & hl.is_defined(ht.context)
+        & hl.is_defined(ht.x)
+        & hl.all(hl.is_defined, ht.x)
     )
+    features = _check_training_rows(ht, complete)
 
-    return ht, _check_training_rows(ht)
+    return ht.filter(complete), features
 
 
 def _expit(eta: np.ndarray) -> np.ndarray:
@@ -280,7 +304,7 @@ def _collect_context_rows(
     training Table has about 440,000 rows of 53 features, about 190 MB as float64.
 
     :param ht: Training rows with ``label``, ``context``, and ``x``, and ``fold`` if
-        ``with_fold`` is True.
+        ``with_fold`` is True, with ``label`` and ``context`` defined.
     :param with_fold: Whether to collect each row's fold too. Default is False.
     :return: Dictionary of context to a struct with ``label`` (float array), ``x``
         (float matrix, NaN for a missing value), and, with ``with_fold``, ``fold``
@@ -290,8 +314,6 @@ def _collect_context_rows(
     rows = ht.aggregate(hl.agg.group_by(ht.context, hl.agg.collect(hl.tuple(fields))))
     contexts = {}
     for context, context_rows in rows.items():
-        if context is None:
-            continue
         columns = list(zip(*context_rows))
         n = len(context_rows)
         contexts[context] = hl.Struct(
@@ -319,6 +341,39 @@ def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
     return keep if keep and 0 < n_mutated < len(y) else None
 
 
+def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
+    """
+    Check whether the features separate the labels, even in part.
+
+    The labels are separated when some linear predictor is at least 0 on every
+    mutated row and at most 0 on every background row, and not 0 on every row. The
+    log loss then has no minimum, so no fit can converge (Albert and Anderson,
+    1984). This solves Konis's (2007) linear program, as R's `detectseparation
+    <https://cran.r-project.org/package=detectseparation>`_ package does: maximize
+    the summed margins ``s * (exog @ beta)``, with ``s`` 1 on mutated rows and -1 on
+    background rows, keeping every margin at least 0 and each coefficient in [-1, 1].
+    ``beta = 0`` gives 0, so the labels are separated when some margin is above
+    :data:`_SEPARATION_MARGIN`.
+
+    :param y: 0/1 labels.
+    :param exog: Standardized feature matrix with a leading column of ones.
+    :return: Whether the features separate the labels, or None if the linear
+        program wasn't solved.
+    """
+    a = np.where(y == 1, 1.0, -1.0)[:, None] * exog
+    result = scipy.optimize.linprog(
+        -a.sum(axis=0),
+        A_ub=-a,
+        b_ub=np.zeros(len(y)),
+        bounds=(-1, 1),
+        method="highs",
+    )
+    if result.status != 0:
+        return None
+
+    return bool((a @ result.x).max() > _SEPARATION_MARGIN)
+
+
 def _check_unpenalized_method(unpenalized_method: str) -> None:
     """
     Check that ``unpenalized_method`` is one of :data:`_UNPENALIZED_METHODS`.
@@ -340,6 +395,7 @@ def _fit_logistic(
     max_iter: Optional[int] = None,
     tol: Optional[float] = None,
     unpenalized_method: str = "fit_regularized",
+    check_separation: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
     Fit a logistic model of the labels on the standardized features, on the driver.
@@ -351,25 +407,35 @@ def _fit_logistic(
 
     - ``"fit_regularized"``, the call Gnocchi made for its screen and models:
       ``Logit.fit_regularized(method="l1", alpha=0)``, an L1 fit with no penalty by
-      SciPy's SLSQP, so the maximum likelihood fit. See Gnocchi's `screen
+      SciPy's SLSQP. It stops when a step changes the loss by less than its
+      accuracy, at a gradient of about 1e-6, so it is close to, but not exactly, the
+      maximum likelihood fit. See Gnocchi's `screen
       <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L49>`_
       and Ruchit Panchal's `refit of the models
       <https://github.com/Ruchit10/gene_deserts/blob/ce4fedb8e09c91857b1334749cdf80b17ddfaa76/regional_corrections/generate_context_models.py#L262>`_;
       Gnocchi's own model fitting code isn't published, but its saved models are
       fits of this kind. ``max_iter`` and ``tol`` are
       SLSQP's iteration limit and accuracy, by default statsmodels' 1000 and 1e-10, as
-      Gnocchi used. It reports converged whenever SLSQP stops normally, also when the
-      features separate the labels and the loss has no minimum.
+      Gnocchi used. SLSQP can stop normally even when the features separate the
+      labels and the loss has no minimum.
     - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
-      changes no coefficient by more than ``tol`` (default 1e-8) within ``max_iter``
-      steps (default 50), which a fit whose features separate the labels doesn't do.
-      It has no step halving, so from the label rate's intercept its first step can
-      overshoot to a singular Hessian, which raises numpy's LinAlgError, and
-      statsmodels adds only an absolute ridge of 1e-10 to the Hessian, so nearly
-      collinear features can keep it from converging. On exactly collinear features
-      it converges or raises LinAlgError, so the fit is left out, depending on
-      rounding in the platform's linear algebra library: it converged on macOS and
-      raised in CI on Linux.
+      changes no coefficient by more than ``tol`` (default 1e-8) before it has taken
+      ``max_iter`` steps (default 50); statsmodels reports a fit that takes all
+      ``max_iter`` steps as not converged. A fit whose features separate the labels
+      doesn't converge. It has no step halving, and statsmodels adds only an
+      absolute ridge of 1e-10 to the Hessian, so nearly collinear features can keep
+      it from converging.
+
+    Either way, with ``check_separation``, whether the features separate the labels,
+    even in part, is checked by linear programming (:func:`_separates`), and a fit
+    whose features separate them is reported not converged.
+
+    After either fit, statsmodels also inverts the Hessian for standard errors, which
+    the models don't use. On exactly collinear features that can fail, depending on
+    rounding in the platform's linear algebra library and so on the row order, and
+    raise numpy's LinAlgError, so the fit is left out even when it worked: on 300
+    random orders of 2,000 such rows on macOS, 10 ``"fit_regularized"`` and 16
+    ``"newton"`` fits raised, and 32 more ``"newton"`` fits didn't converge.
 
     With a penalty the fit is scikit-learn's L-BFGS on summed log loss + ``penalty`` /
     2 * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is
@@ -385,14 +451,17 @@ def _fit_logistic(
         Default is None.
     :param unpenalized_method: statsmodels fit without a penalty, one of
         :data:`_UNPENALIZED_METHODS`. Default is ``"fit_regularized"``.
+    :param check_separation: Whether to check a fit without a penalty for features
+        that separate the labels. Default is True.
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
-        ``converged``, the number of rows with a fitted probability numerically 0 or
-        1 (``n_saturated``), and statsmodels' results without a penalty
-        (``result``, else None); only ``keep``, ``n``, ``n_mutated``, and ``error``,
-        the message, when the fit raised numpy's LinAlgError (a singular or
-        non-finite Hessian); or None when the rows have one label or no feature
-        varies.
+        ``converged``, whether the features separate the labels (``separated``: None
+        if that couldn't be checked, False if it wasn't), the number of rows with a
+        fitted probability numerically 0 or 1 (``n_saturated``), and statsmodels'
+        results without a penalty (``result``, else None); only ``keep``, ``n``,
+        ``n_mutated``, and ``error``, the message, when the fit raised numpy's
+        LinAlgError (a singular or non-finite Hessian); or None when the rows have
+        one label or no feature varies.
     """
     keep = _varying_features(y, x)
     if keep is None:
@@ -412,10 +481,12 @@ def _fit_logistic(
                 y, z, exog, penalty, max_iter, tol, unpenalized_method
             )
         except np.linalg.LinAlgError as error:
-            # A singular or non-finite Hessian. The callers leave the fit out, as
+            # A singular or non-finite Hessian, usually when statsmodels inverts it
+            # for standard errors after the fit. The callers leave the fit out, as
             # Gnocchi's screen and Ruchit's refits did.
             return {"keep": keep, "n": n, "n_mutated": n_mutated, "error": str(error)}
     p = _expit(beta[0] + z @ beta[1:])
+    separated = _separates(y, exog) if penalty == 0 and check_separation else False
 
     return {
         "keep": keep,
@@ -425,7 +496,8 @@ def _fit_logistic(
         "coefs": beta[1:].tolist(),
         "n": n,
         "n_mutated": n_mutated,
-        "converged": converged,
+        "converged": converged and not separated,
+        "separated": separated,
         "n_saturated": int(
             np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
         ),
@@ -547,12 +619,12 @@ def fit_regional_mutation_rate_models(
     """
     Fit a logistic regional mutation rate model for each context.
 
-    For each context, rows missing the label or any of its features are dropped, and
-    features with a single value in the remaining rows are left out, since they carry
-    no information and can't be standardized. The features are standardized with
-    their mean and standard deviation (ddof=0), and the fit minimizes the summed log
-    loss of the context's rows + ``ridge_penalty`` / 2 * sum(coef ** 2), with the
-    intercept unpenalized. A site's linear predictor is
+    Rows missing the context, the label, or any of the features are dropped, and in
+    each context, features with a single value in the remaining rows are left out,
+    since they carry no information and can't be standardized. The features are
+    standardized with their mean and standard deviation (ddof=0), and the fit
+    minimizes the summed log loss of the context's rows + ``ridge_penalty`` / 2 *
+    sum(coef ** 2), with the intercept unpenalized. A site's linear predictor is
     ``intercept + sum(coefs * (x - mean) / sd)``.
 
     The penalty is a total for each context, not per row: it is the precision of a
@@ -562,14 +634,17 @@ def fit_regional_mutation_rate_models(
     rows applies as is to a fit on all of them. A per-row penalty would shrink a fit
     on all the rows about twice as much as the two-fold tuning fits it was chosen on.
 
-    The rows are collected to the driver in one pass and each context is fit there
-    (:func:`_fit_logistic`): without a penalty by statsmodels, by default with
-    Gnocchi's ``Logit.fit_regularized(method="l1", alpha=0)``, and with one by
-    scikit-learn's L-BFGS. Without a penalty, features that separate the labels, even
-    in part, leave the loss without a minimum. ``"newton"`` then doesn't converge,
-    but ``"fit_regularized"`` reports converged wherever SLSQP stops, so only the
-    warning about fitted probabilities numerically 0 or 1 can point to it; that
-    warning is logged for unpenalized fits, as R's glm.fit warns, without changing
+    ``ht`` is read twice, once to check its rows and once to collect them to the
+    driver, so checkpoint it first if it is expensive to compute. Each context is fit
+    on the driver (:func:`_fit_logistic`): without a penalty by statsmodels, by
+    default with Gnocchi's ``Logit.fit_regularized(method="l1", alpha=0)``, and with
+    one by scikit-learn's L-BFGS. Without a penalty, features that separate the
+    labels, even in part, leave the loss without a minimum, though SLSQP can still
+    stop normally. So each unpenalized fit is checked for separation by linear
+    programming, as in R's detectseparation package, and a fit whose features
+    separate the labels is marked not converged, whichever method fit it; with a
+    penalty the loss always has a minimum. Fitted probabilities numerically 0 or 1
+    are logged for unpenalized fits, as R's glm.fit warns, without changing
     ``converged``. ``"newton"`` may also not converge on collinear or nearly
     collinear features, though its predictions are right. A fit that raises numpy's
     LinAlgError (a singular or non-finite Hessian) leaves its context without a
@@ -610,31 +685,45 @@ def fit_regional_mutation_rate_models(
         )
         if model is None:
             logger.info(
-                "No model for %s: no rows of one label, or no feature varies.", context
+                "No model for %s: no complete rows of one label, or no feature"
+                " varies.",
+                context,
             )
             continue
         if "error" in model:
             failed.append(f"{context} ({model['error']})")
             continue
+        # statsmodels' results hold a copy of the context's rows; they aren't needed.
+        del model["result"]
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)
         models[context] = {**model, "features": [features[i] for i in model["keep"]]}
-        if not model["converged"]:
+        if model["separated"]:
+            logger.warning(
+                "The model fit for %s did not converge: its features separate the"
+                " labels, at least in part, so the loss has no minimum.",
+                context,
+            )
+        elif not model["converged"]:
             logger.warning(
                 "The model fit for %s did not converge%s.",
                 context,
                 (
                     ""
                     if ridge_penalty
-                    else ": its features may separate the labels, at least in part,"
-                    " or be collinear"
+                    else ": it may need more iterations, or its features may be"
+                    " collinear"
                 ),
+            )
+        if model["separated"] is None:
+            logger.warning(
+                "%s: whether its features separate the labels couldn't be checked.",
+                context,
             )
         if model["n_saturated"] and not ridge_penalty:
             logger.warning(
-                "%s: %d training rows have a fitted probability numerically 0 or 1,"
-                " so its features may separate the labels.",
+                "%s: %d training rows have a fitted probability numerically 0 or 1.",
                 context,
                 model["n_saturated"],
             )
@@ -690,7 +779,8 @@ def screen_regional_mutation_rate_features(
     A fit that doesn't converge has a missing ``coef``, ``se``, and ``p_value``, so a
     cutoff on the p-value never selects it; these fits are counted in a warning. With
     ``"newton"`` that includes a feature that separates the labels; with
-    ``"fit_regularized"`` such a fit usually converges, with a large standard error.
+    ``"fit_regularized"`` such a fit usually converges, with a large standard error,
+    since the screen, like Gnocchi's, doesn't check for separation.
     A fit that raises numpy's LinAlgError (a singular or non-finite Hessian) has a
     missing ``coef`` too, as in Gnocchi's screen, and a fit whose standard error
     can't be computed, or isn't finite, has a missing ``se`` and ``p_value``; both are
@@ -752,6 +842,7 @@ def screen_regional_mutation_rate_features(
                     max_iter,
                     tol,
                     unpenalized_method,
+                    check_separation=False,
                 )
                 if r
                 else None
@@ -1153,9 +1244,9 @@ def regional_mutation_rate_expr(
 
     Models that didn't converge (``converged`` is False) are skipped by default, with
     a warning naming them: their contexts get a rate of 1.0, as if they had no model.
-    A model whose features separate the labels can give rates far from 1 that mean
-    nothing. With ``skip_non_converged`` False they are applied as fit, still with
-    the warning.
+    These include models whose features separate the labels, which can give rates
+    far from 1 that mean nothing. With ``skip_non_converged`` False they are applied
+    as fit, still with the warning.
 
     .. note::
 

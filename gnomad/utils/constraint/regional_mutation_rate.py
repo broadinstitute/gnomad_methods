@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
+import scipy.linalg
 import scipy.optimize
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
@@ -73,6 +74,15 @@ Margin above which a row counts as separated in :func:`_separates`.
 
 The margins are on the standardized features, with each coefficient in [-1, 1]:
 separated rows get margins of about 1, and the rest are 0 to rounding.
+"""
+
+
+_FALLBACK_NOTICE = "resort to lbfgs"
+"""
+Text of scikit-learn's warnings that its Newton solver is handing a fit to L-BFGS.
+
+They only announce the fallback; whether the fit converged is L-BFGS's result. See
+:func:`_solve_logistic`.
 """
 
 
@@ -327,7 +337,8 @@ def _fit_logistic(
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, whether the features separate the labels (``separated``, None
-        if that couldn't be checked), and the number of rows with a fitted
+        if that couldn't be checked), why scikit-learn finished the fit with L-BFGS
+        (``fallback``, None if it didn't), and the number of rows with a fitted
         probability numerically 0 or 1 (``n_saturated``); or None when the rows have
         one label or no feature varies.
     """
@@ -338,7 +349,7 @@ def _fit_logistic(
     mean = x.mean(axis=0)
     sd = np.sqrt(((x - mean) ** 2).mean(axis=0))
     z = (x - mean) / sd
-    intercept, coefs, converged = _solve_logistic(y, z, max_iter, tol)
+    intercept, coefs, converged, fallback = _solve_logistic(y, z, max_iter, tol)
     separated = _separates(y, np.c_[np.ones(len(y)), z])
     p = _expit(intercept + z @ coefs)
 
@@ -352,6 +363,7 @@ def _fit_logistic(
         "n_mutated": int(round(y.sum())),
         "converged": converged and not separated,
         "separated": separated,
+        "fallback": fallback,
         "n_saturated": int(
             np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
         ),
@@ -360,7 +372,7 @@ def _fit_logistic(
 
 def _solve_logistic(
     y: np.ndarray, z: np.ndarray, max_iter: int, tol: float
-) -> Tuple[float, np.ndarray, bool]:
+) -> Tuple[float, np.ndarray, bool, Optional[str]]:
     """
     Fit a logistic model with scikit-learn's Newton solver.
 
@@ -373,28 +385,45 @@ def _solve_logistic(
     with no penalty by SciPy's SLSQP, which stops close to the same fit; Gnocchi's
     own model fitting code isn't published.
 
-    ``tol`` applies to the largest component of the gradient of the mean log loss.
-    The fit has converged unless scikit-learn warns that it ran out of iterations or
-    its line search failed. On exactly collinear features the Newton step can't be
-    solved, and scikit-learn finishes the fit with L-BFGS, whose predictions are
-    still right.
+    The solver stops when the largest component of the gradient of the mean log loss
+    is at most ``tol``, and so is half the squared Newton decrement. When a Newton
+    step fails, scikit-learn warns that it will "resort to lbfgs" and finishes the
+    fit with L-BFGS, with ``tol`` on the gradient: on a singular or ill-conditioned
+    Hessian (a ``LinAlgWarning``; collinear features), and on a failed line search or
+    a Hessian with many negative values (a ``ConvergenceWarning``). Those warnings
+    only announce the fallback, so the fit has converged unless scikit-learn also
+    warns that it ran out of iterations, or that L-BFGS failed. After a fallback on
+    collinear features the predictions are right, but the collinear features'
+    coefficients aren't identifiable. A fit whose features separate the labels can
+    stop anywhere without a warning, which is why :func:`_fit_logistic` checks for
+    separation.
 
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
     :param max_iter: Maximum number of Newton iterations.
     :param tol: Convergence tolerance.
-    :return: The intercept, the coefficients, and whether the fit converged.
+    :return: The intercept, the coefficients, whether the fit converged, and why
+        scikit-learn finished the fit with L-BFGS (None if it didn't).
     """
     with warnings.catch_warnings(record=True) as caught:
-        # Record every warning, so none is printed; non-convergence is reported by
-        # the caller.
+        # Record every warning, so none is printed; the caller reports them.
         warnings.simplefilter("always")
         fit = LogisticRegression(
             C=np.inf, solver="newton-cholesky", max_iter=max_iter, tol=tol
         ).fit(z, y)
-    converged = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
+    notices = [w for w in caught if _FALLBACK_NOTICE in str(w.message)]
+    converged = not any(
+        issubclass(w.category, ConvergenceWarning) and w not in notices for w in caught
+    )
+    fallback = None
+    if notices:
+        fallback = (
+            "a singular Hessian (collinear features)"
+            if issubclass(notices[0].category, scipy.linalg.LinAlgWarning)
+            else "a failed Newton step"
+        )
 
-    return float(fit.intercept_[0]), fit.coef_[0], converged
+    return float(fit.intercept_[0]), fit.coef_[0], converged, fallback
 
 
 def fit_regional_mutation_rate_models(
@@ -426,10 +455,10 @@ def fit_regional_mutation_rate_models(
     :param max_iter: Maximum number of Newton iterations of each fit. Default is 100,
         scikit-learn's.
     :param tol: Convergence tolerance of each fit, on the largest component of the
-        gradient of the mean log loss. Default is 1e-8: scikit-learn's default of
-        1e-4 left linear predictors up to 0.005 from the optimum on synthetic contexts
-        shaped like gnomad-constraint's training rows, for one or two more
-        iterations.
+        gradient of the mean log loss (see :func:`_solve_logistic`). Default is 1e-8:
+        scikit-learn's default of 1e-4 left linear predictors 0.005 to 0.03 from the
+        optimum on synthetic contexts shaped like gnomad-constraint's training rows,
+        for one or two more iterations.
     :return: Table keyed by ``context`` with one row per modeled context: the kept
         ``features``, their training ``mean`` and ``sd``, ``coefs``, ``intercept``,
         ``ave`` (the predicted probability with every feature at its mean),
@@ -482,9 +511,22 @@ def _log_model_fits(
             )
         elif not model["converged"]:
             logger.warning(
-                "The model fit for %s did not converge: it may need more iterations"
-                " (max_iter).",
+                "The model fit for %s did not converge: it ran out of iterations"
+                " (max_iter), or the L-BFGS fit scikit-learn fell back to failed.",
                 context,
+            )
+        if model["fallback"]:
+            logger.warning(
+                "%s: scikit-learn's Newton solver hit %s, so the fit was finished with"
+                " L-BFGS.%s",
+                context,
+                model["fallback"],
+                (
+                    " Its predictions are right, but the collinear features'"
+                    " coefficients aren't identifiable."
+                    if "collinear" in model["fallback"]
+                    else ""
+                ),
             )
         if model["separated"] is None:
             logger.warning(

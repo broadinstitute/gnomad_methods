@@ -45,6 +45,20 @@ scikit-learn's Newton solver stops when its largest component is at most ``tol``
 """
 
 
+NEWTON_NOT_CONVERGED = "Newton solver did not converge after 3 iterations."
+"""scikit-learn's warning that the Newton solver ran out of iterations."""
+
+LINE_SEARCH_FALLBACK = (
+    "Line search of Newton solver NewtonCholeskySolver at iteration #3 did not"
+    " converge after 21 line search refinement iterations. It will now resort to lbfgs"
+    " instead."
+)
+"""scikit-learn's warning that a failed line search hands the fit to L-BFGS."""
+
+LBFGS_FAILED = "lbfgs failed to converge after 2 iteration(s) (status=1)"
+"""scikit-learn's warning that L-BFGS failed (the start of it)."""
+
+
 def _expit(x: np.ndarray) -> np.ndarray:
     """Return the logistic function of ``x``."""
     return 1.0 / (1.0 + np.exp(-x))
@@ -98,7 +112,7 @@ def _heavy_tailed_rows() -> List[Dict]:
     Return 200 rows of three lognormal features, labeled by a logistic model of ``a``.
 
     The features have an sd of 2 on the log scale, so a few standardized values are
-    far out. The second full Newton step from the start overshoots on these rows.
+    far out.
     """
     rng = np.random.default_rng(52)
     log_x = rng.normal(size=(200, 3))
@@ -303,10 +317,9 @@ class TestFitRegionalMutationRateModels:
         """
         Test that the fit reaches the minimum on heavy-tailed rows.
 
-        A few standardized values are far out, so a full Newton step from the start
-        overshoots; scikit-learn's Newton solver searches along each step. From the
-        label rate's intercept, where an earlier Hail fit started, its first full
-        step overshot to a singular Hessian and it raised an error.
+        A few standardized values are far out, which made an earlier fit, started at
+        the label rate's intercept, overshoot to a singular Hessian and raise an
+        error. The gradient is 0 at the fit.
         """
         rows = _heavy_tailed_rows()
         model = _models(
@@ -348,20 +361,30 @@ class TestFitRegionalMutationRateModels:
         with pytest.raises(ValueError, match="have a label other than 0 or 1"):
             fit_regional_mutation_rate_models(ht)
 
-    def test_collinear_features(self) -> None:
+    def test_collinear_features(self, caplog: pytest.LogCaptureFixture) -> None:
         """
         Test that collinear features fit with the same predictions as without them.
 
         ``c`` is a linear function of ``a``, so the Hessian is singular: the Newton
         step can't be solved, and scikit-learn finishes the fit with L-BFGS, warning
         with SciPy's LinAlgWarning, not a ConvergenceWarning, so the fit converges.
-        statsmodels, which fit these models before, inverted the Hessian after the fit
-        and could raise LinAlgError, leaving the context without a model.
+        The fallback is logged, since the collinear features' coefficients aren't
+        identifiable. statsmodels, which fit these models before, inverted the
+        Hessian after the fit and could raise LinAlgError, leaving the context
+        without a model.
         """
         rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
-        model = _models(
-            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
-        )["AAA"]
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, {"AAA": ["a", "b", "c"]})
+                )
+            )["AAA"]
+        assert any(
+            m.startswith("AAA: scikit-learn's Newton solver hit a singular Hessian")
+            and "coefficients aren't identifiable" in m
+            for m in _warnings(caplog)
+        )
         without_c = _models(
             fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
         )["AAA"]
@@ -405,11 +428,12 @@ class TestFitRegionalMutationRateModels:
         """
         Test that a fit whose features separate the labels is flagged and not applied.
 
-        The log loss of these rows has no minimum, but scikit-learn's Newton solver
-        can stop without a warning, so only the linear program finds the separation;
-        with ``c`` separating the labels in part, no fitted probability rounds to 0
-        or 1 either. The model is marked not converged, so its context gets a rate of
-        1.0 when the rates are applied.
+        The log loss of these rows has no minimum. With ``c`` separating the labels
+        in part, scikit-learn's Newton solver stops without a warning and no fitted
+        probability rounds to 0 or 1, so only the linear program finds the
+        separation; on the completely separated rows scikit-learn also warns. The
+        warning says the features separate the labels either way. The model is marked
+        not converged, so its context gets a rate of 1.0 when the rates are applied.
         """
         if separation == "partial":
             separated = _separated_rows()
@@ -611,40 +635,60 @@ class TestFitRegionalMutationRateModels:
             )["AAA"]
         assert not model.converged
         assert [m for m in _warnings(caplog) if "AAA did not converge" in m] == [
-            "The model fit for AAA did not converge: it may need more iterations"
-            " (max_iter)."
+            "The model fit for AAA did not converge: it ran out of iterations"
+            " (max_iter), or the L-BFGS fit scikit-learn fell back to failed."
         ]
 
-    def test_fit_flagged_by_scikit_learn(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        "messages, converged",
+        [
+            ([NEWTON_NOT_CONVERGED], False),
+            ([LINE_SEARCH_FALLBACK], True),
+            ([LINE_SEARCH_FALLBACK, LBFGS_FAILED], False),
+        ],
+    )
+    def test_convergence_warnings(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        messages: List[str],
+        converged: bool,
+    ) -> None:
         """
-        Test that a fit scikit-learn warns about isn't converged.
+        Test which of scikit-learn's ConvergenceWarnings mark a fit not converged.
 
-        scikit-learn warns when the Newton solver's line search fails before
-        ``max_iter``, as well as when it runs out of iterations, so the warning, not
-        the number of iterations, decides ``converged``. Its other warnings don't,
-        such as the LinAlgWarning of collinear features.
+        A warning that the Newton solver ran out of iterations does, and so does one
+        that L-BFGS failed. A warning that a failed Newton step makes it "resort to
+        lbfgs" only announces the fallback, so it doesn't: whether the fit converged
+        is then L-BFGS's result. The fallback is logged.
         """
         original = LogisticRegression.fit
 
         def fit(self, *args, **kwargs):
             result = original(self, *args, **kwargs)
-            warnings.warn("Line search did not converge.", ConvergenceWarning)
+            for message in messages:
+                warnings.warn(message, ConvergenceWarning)
             return result
 
         monkeypatch.setattr(LogisticRegression, "fit", fit)
-        model = _models(
-            fit_regional_mutation_rate_models(
-                _prepared(_training_rows(), {"AAA": ["a", "b"]})
-            )
-        )["AAA"]
-        assert not model.converged
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_training_rows(), {"AAA": ["a", "b"]})
+                )
+            )["AAA"]
+        assert model.converged == converged
+        assert any(
+            m.startswith("AAA: scikit-learn's Newton solver hit a failed Newton step")
+            for m in _warnings(caplog)
+        ) == (LINE_SEARCH_FALLBACK in messages)
 
     def test_tol(self) -> None:
         """
         Test that ``tol`` sets when each fit stops.
 
-        With a loose tolerance on the gradient, the fit stops after two Newton steps
-        and reports converged, with a gradient of about 0.01 rather than 0.
+        With a loose tolerance on the gradient, the fit stops early and reports
+        converged, with a gradient above 1e-3 rather than 0.
         """
         rows = _training_rows()
         model = _models(

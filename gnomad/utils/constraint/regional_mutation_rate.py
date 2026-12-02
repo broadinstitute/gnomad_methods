@@ -85,12 +85,6 @@ likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
 :func:`_fit_logistic`.
 """
 
-_MAX_ITER = 50
-"""Default iteration limit of the Newton fit."""
-
-_TOL = 1e-8
-"""Default convergence tolerance of the Newton fit."""
-
 
 def prepare_regional_mutation_rate_training_ht(
     ht: hl.Table,
@@ -349,12 +343,12 @@ def _fit_logistic(
       Gnocchi used. SLSQP can stop normally even when the features separate the
       labels and the loss has no minimum.
     - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
-      changes no coefficient by more than ``tol`` (default 1e-8) before it has taken
-      ``max_iter`` steps (default 50); statsmodels reports a fit that takes all
-      ``max_iter`` steps as not converged. A fit whose features separate the labels
-      doesn't converge. It has no step halving, and statsmodels adds only an
-      absolute ridge of 1e-10 to the Hessian, so nearly collinear features can keep
-      it from converging.
+      changes no coefficient by more than ``tol`` before it has taken ``max_iter``
+      steps, by default statsmodels' 1e-8 and 35; statsmodels reports a fit that
+      takes all ``max_iter`` steps as not converged. A fit whose features separate
+      the labels doesn't converge. It has no step halving, and statsmodels adds
+      only an absolute ridge of 1e-10 to the Hessian, so nearly collinear features
+      can keep it from converging.
 
     Either way, whether the features separate the labels, even in part, is checked
     by linear programming (:func:`_separates`), and a fit whose features separate
@@ -454,12 +448,12 @@ def _solve_logistic(
             method="l1", alpha=0.0, disp=False, **limits
         )
     else:
+        limits = {
+            **({"maxiter": max_iter} if max_iter is not None else {}),
+            **({"tol": tol} if tol is not None else {}),
+        }
         result = sm.Logit(y, exog).fit(
-            method="newton",
-            maxiter=_MAX_ITER if max_iter is None else max_iter,
-            tol=_TOL if tol is None else tol,
-            disp=False,
-            warn_convergence=False,
+            method="newton", disp=False, warn_convergence=False, **limits
         )
 
     return np.asarray(result.params), bool(result.mle_retvals["converged"]), result

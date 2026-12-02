@@ -86,6 +86,36 @@ likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
 """
 
 
+def _check_feature_types(
+    ht: hl.Table, features: Union[List[str], Dict[str, List[str]]]
+) -> None:
+    """
+    Check that the features are numeric or boolean fields.
+
+    ``hl.float64`` also parses strings, so a string feature would only fail, or be
+    misread, when the models are fit.
+
+    :param ht: Training Table with the feature fields.
+    :param features: Feature fields: one list, or a dict of context to list.
+    :return: None.
+    """
+    feature_fields = (
+        [f for fs in features.values() for f in fs]
+        if isinstance(features, dict)
+        else features
+    )
+    not_numeric = [
+        f
+        for f in dict.fromkeys(feature_fields)
+        if not isinstance(ht[f], hl.expr.NumericExpression)
+    ]
+    if not_numeric:
+        raise ValueError(
+            "Features must be numeric or boolean fields; these are not:"
+            f" {', '.join(not_numeric)}."
+        )
+
+
 def prepare_regional_mutation_rate_training_ht(
     ht: hl.Table,
     features: Union[List[str], Dict[str, List[str]]],
@@ -112,24 +142,7 @@ def prepare_regional_mutation_rate_training_ht(
         ``x``, the float64 values of the row's features in order (missing, with a
         dict, for a context not in it). Its only global is ``features``.
     """
-    # hl.float64 also parses strings, so a string field would only fail, or be
-    # misread, when the models are fit.
-    feature_fields = (
-        [f for fs in features.values() for f in fs]
-        if isinstance(features, dict)
-        else features
-    )
-    not_numeric = [
-        f
-        for f in dict.fromkeys(feature_fields)
-        if not isinstance(ht[f], hl.expr.NumericExpression)
-    ]
-    if not_numeric:
-        raise ValueError(
-            "Features must be numeric or boolean fields; these are not:"
-            f" {', '.join(not_numeric)}."
-        )
-
+    _check_feature_types(ht, features)
     context_expr = ht.context if context_expr is None else context_expr
     # x holds a row's features in one array, so they are all converted to float64.
     if isinstance(features, dict):
@@ -488,7 +501,8 @@ def fit_regional_mutation_rate_models(
     collinear features, though its predictions are right. A fit that raises numpy's
     LinAlgError (a singular or non-finite Hessian) leaves its context without a
     model, as Ruchit's refits did. Contexts with no model, features left out because
-    they are constant, fits that raise, and fits that don't converge are logged.
+    they are constant, fits that raise, and fits that don't converge are logged
+    (:func:`_log_model_fits`).
     Feature values must be finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
@@ -509,7 +523,7 @@ def fit_regional_mutation_rate_models(
     _check_unpenalized_method(unpenalized_method)
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
     rows = _collect_context_rows(ht)
-    models, failed = {}, []
+    models, failed = {}, {}
     for context, features in context_features.items():
         r = rows.get(context)
         model = (
@@ -518,21 +532,45 @@ def fit_regional_mutation_rate_models(
             else None
         )
         if model is None:
+            continue
+        if "error" in model:
+            failed[context] = model["error"]
+            continue
+        # statsmodels' results hold a copy of the context's rows; they aren't needed.
+        del model["result"]
+        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
+    _log_model_fits(context_features, models, failed)
+
+    return _models_ht(models)
+
+
+def _log_model_fits(
+    context_features: Dict[str, List[str]],
+    models: Dict[str, Dict[str, Any]],
+    failed: Dict[str, str],
+) -> None:
+    """
+    Log each context with no model, and each model's constant features and problems.
+
+    :param context_features: Features of each context that was to be modeled.
+    :param models: Model of each modeled context, from :func:`_fit_logistic`.
+    :param failed: Error message of each context whose fit raised LinAlgError.
+    :return: None.
+    """
+    for context, features in context_features.items():
+        if context in failed:
+            continue
+        model = models.get(context)
+        if model is None:
             logger.info(
                 "No model for %s: no complete rows of one label, or no feature"
                 " varies.",
                 context,
             )
             continue
-        if "error" in model:
-            failed.append(f"{context} ({model['error']})")
-            continue
-        # statsmodels' results hold a copy of the context's rows; they aren't needed.
-        del model["result"]
         if len(model["keep"]) < len(features):
             constant = [f for i, f in enumerate(features) if i not in model["keep"]]
             logger.info("%s: features left out (constant): %s", context, constant)
-        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
         if model["separated"]:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
@@ -560,10 +598,19 @@ def fit_regional_mutation_rate_models(
         logger.warning(
             "The model fits of these contexts raised LinAlgError (a singular or"
             " non-finite Hessian), so they have no model: %s.",
-            ", ".join(failed),
+            ", ".join(f"{c} ({e})" for c, e in failed.items()),
         )
     logger.info("%d of %d contexts modeled.", len(models), len(context_features))
 
+
+def _models_ht(models: Dict[str, Dict[str, Any]]) -> hl.Table:
+    """
+    Make a models Table from the fitted models.
+
+    :param models: Model of each modeled context, from :func:`_fit_logistic`, with
+        its ``features``.
+    :return: Table keyed by ``context`` (see :data:`MODELS_HT_SCHEMA`).
+    """
     return hl.Table.parallelize(
         [
             {
@@ -667,6 +714,36 @@ def regional_mutation_rate_expr(
         default, the rates of contexts missing a model feature are missing within the
         dict.
     """
+    models = _models_to_apply(models_ht, contexts, skip_non_converged)
+    if not models:
+        return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
+
+    def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:
+        rates = dict(zip([m.context for m in models], model_rates))
+        if missing_feature_rate is not None:
+            rates = {c: hl.or_else(r, missing_feature_rate) for c, r in rates.items()}
+
+        # A context without a model has no regional effect.
+        return hl.or_missing(
+            hl.any(*[hl.is_defined(r) for r in model_rates]),
+            hl.dict({c: rates.get(c, 1.0) for c in contexts}),
+        )
+
+    # Bind the models' rates so each is computed once per window.
+    return hl.bind(_rates, *[_model_rate_expr(features_expr, m) for m in models])
+
+
+def _models_to_apply(
+    models_ht: hl.Table, contexts: List[str], skip_non_converged: bool
+) -> List[hl.Struct]:
+    """
+    Collect the models of ``contexts`` to apply, warning about those not converged.
+
+    :param models_ht: Models Table (:func:`fit_regional_mutation_rate_models`).
+    :param contexts: Contexts to include in the rates.
+    :param skip_non_converged: Whether to leave out the models that didn't converge.
+    :return: The models to apply. When there are none, that is logged in a warning.
+    """
     models = [m for m in models_ht.collect() if m.context in contexts]
     non_converged = sorted(m.context for m in models if not m.converged)
     if non_converged:
@@ -685,21 +762,8 @@ def regional_mutation_rate_expr(
         logger.warning(
             "None of the contexts has a model to apply, so every rate is missing."
         )
-        return hl.missing(hl.tdict(hl.tstr, hl.tfloat64))
 
-    def _rates(*model_rates: hl.expr.Float64Expression) -> hl.expr.DictExpression:
-        rates = dict(zip([m.context for m in models], model_rates))
-        if missing_feature_rate is not None:
-            rates = {c: hl.or_else(r, missing_feature_rate) for c, r in rates.items()}
-
-        # A context without a model has no regional effect.
-        return hl.or_missing(
-            hl.any(*[hl.is_defined(r) for r in model_rates]),
-            hl.dict({c: rates.get(c, 1.0) for c in contexts}),
-        )
-
-    # Bind the models' rates so each is computed once per window.
-    return hl.bind(_rates, *[_model_rate_expr(features_expr, m) for m in models])
+    return models
 
 
 def regional_mutation_rate_normalization_factors_agg_expr(

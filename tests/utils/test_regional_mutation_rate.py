@@ -559,10 +559,17 @@ class TestFitRegionalMutationRateModels:
             models = _models(models_ht)
         assert not models["AAA"].converged
         assert models["ACG"].converged
-        assert any(
-            "AAA did not converge" in m and "separate the labels" in m
+        # The warning names the features of the separating direction the linear
+        # program found, which include the one that separates the labels (it isn't
+        # unique, so it can include others).
+        messages = [
+            m
             for m in _warnings(caplog)
-        )
+            if "AAA did not converge" in m and "separate the labels" in m
+        ]
+        assert len(messages) == 1
+        uses = messages[0].split("the separating direction found uses ")[1][:-2]
+        assert ("c" if separation == "partial" else "a") in uses.split(", ")
         windows = hl.Table.parallelize(
             [{"a": 0.0, "b": 5.0, "c": 1.0}],
             hl.tstruct(a=hl.tfloat64, b=hl.tfloat64, c=hl.tfloat64),
@@ -1096,7 +1103,7 @@ class TestScreenRegionalMutationRateFeatures:
             bounds=(-1, 1),
             method="highs",
         )
-        assert _separates(y, exog) == separated
+        assert _separates(y, exog) == ([0] if separated else [])
         assert ((a @ lp.x).max() > 1e-6) == separated
 
     def test_wald_test_that_cant_be_computed(self) -> None:

@@ -101,6 +101,9 @@ They only announce the fallback; whether the fit converged is L-BFGS's result. S
 """
 
 
+########################################################################################
+# Functions for preparing the training Table.
+########################################################################################
 def _check_feature_types(
     ht: hl.Table,
     features: Union[List[str], Dict[str, List[str]]],
@@ -194,6 +197,9 @@ def prepare_regional_mutation_rate_training_ht(
     return ht.select_globals(features=features_expr)
 
 
+########################################################################################
+# Functions for checking and collecting the training rows.
+########################################################################################
 def _check_training_fields(ht: hl.Table, fields: List[str]) -> None:
     """
     Check that a training Table has the fields and ``features`` global it needs.
@@ -292,16 +298,6 @@ def _complete_training_rows(
     return ht.filter(complete), features
 
 
-def _expit(eta: np.ndarray) -> np.ndarray:
-    """
-    Get the logistic function of ``eta`` without overflow.
-
-    :param eta: Linear predictors.
-    :return: Probabilities.
-    """
-    return np.exp(-np.logaddexp(0, -eta))
-
-
 def _collect_context_rows(
     ht: hl.Table, with_fold: bool = False
 ) -> Dict[str, hl.Struct]:
@@ -332,6 +328,19 @@ def _collect_context_rows(
         )
 
     return contexts
+
+
+########################################################################################
+# Functions for fitting one context's logistic model on the driver.
+########################################################################################
+def _expit(eta: np.ndarray) -> np.ndarray:
+    """
+    Get the logistic function of ``eta`` without overflow.
+
+    :param eta: Linear predictors.
+    :return: Probabilities.
+    """
+    return np.exp(-np.logaddexp(0, -eta))
 
 
 def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
@@ -536,50 +545,9 @@ def _solve_logistic(
     return float(fit.intercept_[0]), fit.coef_[0], converged, fallback
 
 
-def _wald_test(
-    z: np.ndarray, intercept: float, coef: float
-) -> Tuple[Optional[float], Optional[float]]:
-    """
-    Get the Wald standard error and p-value of a one-feature fit's coefficient.
-
-    The standard error is from the inverse of the Fisher information of the intercept
-    and the coefficient at the fit, and the two-sided p-value from the normal
-    distribution, as statsmodels' ``Logit`` gives them.
-
-    :param z: The standardized feature, one value per row fit.
-    :param intercept: Fitted intercept.
-    :param coef: Fitted coefficient of the feature.
-    :return: The standard error and two-sided p-value of the coefficient, or None for
-        both when the information can't be inverted or they aren't finite.
-    """
-    p = _expit(intercept + coef * z)
-    w = p * (1 - p)
-    info_00, info_01, info_11 = w.sum(), (w * z).sum(), (w * z**2).sum()
-    det = info_00 * info_11 - info_01**2
-    # Also False when det is NaN.
-    if not det > 0:
-        return None, None
-    se = float(np.sqrt(info_00 / det))
-    p_value = float(2 * scipy.stats.norm.sf(abs(coef) / se))
-
-    return (se, p_value) if np.isfinite(se) and np.isfinite(p_value) else (None, None)
-
-
-def _log_loss(model: Dict[str, Any], y: np.ndarray, x: np.ndarray) -> float:
-    """
-    Sum the log loss of rows under a model from :func:`_fit_logistic`.
-
-    :param model: Model, with the positions of its features in ``x``.
-    :param y: 0/1 labels.
-    :param x: Feature matrix, one row per label.
-    :return: Summed log loss.
-    """
-    z = (x[:, model["keep"]] - model["mean"]) / model["sd"]
-    eta = model["intercept"] + z @ np.array(model["coefs"])
-
-    return float(np.sum(np.logaddexp(0, eta) - y * eta))
-
-
+########################################################################################
+# Functions for fitting the models.
+########################################################################################
 def _check_penalties(penalties: List[float]) -> None:
     """
     Check that ridge penalties were given and that each is finite and at least 0.
@@ -782,6 +750,9 @@ def _models_ht(models: Dict[str, Dict[str, Any]]) -> hl.Table:
     )
 
 
+########################################################################################
+# Functions for screening features one at a time.
+########################################################################################
 def screen_regional_mutation_rate_features(
     ht: hl.Table,
     max_iter: int = 100,
@@ -940,6 +911,35 @@ def _screen_feature(
     }
 
 
+def _wald_test(
+    z: np.ndarray, intercept: float, coef: float
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Get the Wald standard error and p-value of a one-feature fit's coefficient.
+
+    The standard error is from the inverse of the Fisher information of the intercept
+    and the coefficient at the fit, and the two-sided p-value from the normal
+    distribution, as statsmodels' ``Logit`` gives them.
+
+    :param z: The standardized feature, one value per row fit.
+    :param intercept: Fitted intercept.
+    :param coef: Fitted coefficient of the feature.
+    :return: The standard error and two-sided p-value of the coefficient, or None for
+        both when the information can't be inverted or they aren't finite.
+    """
+    p = _expit(intercept + coef * z)
+    w = p * (1 - p)
+    info_00, info_01, info_11 = w.sum(), (w * z).sum(), (w * z**2).sum()
+    det = info_00 * info_11 - info_01**2
+    # Also False when det is NaN.
+    if not det > 0:
+        return None, None
+    se = float(np.sqrt(info_00 / det))
+    p_value = float(2 * scipy.stats.norm.sf(abs(coef) / se))
+
+    return (se, p_value) if np.isfinite(se) and np.isfinite(p_value) else (None, None)
+
+
 def _log_screen_fits(
     features: Dict[str, List[str]],
     results: List[Dict[str, Any]],
@@ -993,6 +993,9 @@ def _log_screen_fits(
         )
 
 
+########################################################################################
+# Functions for tuning and choosing the ridge penalty.
+########################################################################################
 def tune_regional_mutation_rate_penalty(
     ht: hl.Table,
     penalties: Iterable[float],
@@ -1103,6 +1106,21 @@ def tune_regional_mutation_rate_penalty(
         ),
         key=["penalty", "context", "fold"],
     )
+
+
+def _log_loss(model: Dict[str, Any], y: np.ndarray, x: np.ndarray) -> float:
+    """
+    Sum the log loss of rows under a model from :func:`_fit_logistic`.
+
+    :param model: Model, with the positions of its features in ``x``.
+    :param y: 0/1 labels.
+    :param x: Feature matrix, one row per label.
+    :return: Summed log loss.
+    """
+    z = (x[:, model["keep"]] - model["mean"]) / model["sd"]
+    eta = model["intercept"] + z @ np.array(model["coefs"])
+
+    return float(np.sum(np.logaddexp(0, eta) - y * eta))
 
 
 def _log_tuning_fits(
@@ -1330,6 +1348,9 @@ def _penalties_to_compare(rows: Dict[float, hl.Struct]) -> List[float]:
     return compared
 
 
+########################################################################################
+# Functions for applying the models to windows.
+########################################################################################
 def _model_rate_expr(
     features_expr: hl.expr.StructExpression, model: hl.Struct
 ) -> hl.expr.Float64Expression:
@@ -1464,6 +1485,9 @@ def _models_to_apply(
     return models
 
 
+########################################################################################
+# Functions for normalizing the rates.
+########################################################################################
 def regional_mutation_rate_normalization_factors_agg_expr(
     context_expr: hl.expr.StringExpression,
     rate_expr: hl.expr.Float64Expression,

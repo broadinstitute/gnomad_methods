@@ -43,14 +43,16 @@ The functions are used in this order:
 """
 
 import logging
+import numbers
 import sys
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
 import scipy.optimize
 import statsmodels.api as sm
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 
 logging.basicConfig(
@@ -102,11 +104,19 @@ likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
 :func:`_fit_logistic`.
 """
 
-_MAX_ITER = 50
-"""Default iteration limit of the Newton and scikit-learn fits."""
+_RIDGE_FIT_KWARGS = {"max_iter": 1000, "tol": 1e-8}
+"""
+scikit-learn settings of the ridge fit, in place of its defaults (100 and 1e-4).
 
-_TOL = 1e-8
-"""Default convergence tolerance of the Newton and scikit-learn fits."""
+scikit-learn's L-BFGS applies ``tol`` to the gradient of the objective divided by
+the number of rows. On synthetic contexts shaped like the rr training rows (14,000
+to 56,000 rows of 53 correlated, heavy-tailed features), its default of 1e-4
+stopped most fits with the most affected site's linear predictor 0.005 to 0.1 from
+the optimum, and a few further. At 1e-8 most fits stop on its fixed tolerance
+on the change in the objective instead, within about 1e-4 of the optimum, but at
+small penalties on large contexts with correlated features they can need a few
+hundred iterations.
+"""
 
 
 def prepare_regional_mutation_rate_training_ht(
@@ -419,12 +429,12 @@ def _fit_logistic(
       Gnocchi used. SLSQP can stop normally even when the features separate the
       labels and the loss has no minimum.
     - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
-      changes no coefficient by more than ``tol`` (default 1e-8) before it has taken
-      ``max_iter`` steps (default 50); statsmodels reports a fit that takes all
-      ``max_iter`` steps as not converged. A fit whose features separate the labels
-      doesn't converge. It has no step halving, and statsmodels adds only an
-      absolute ridge of 1e-10 to the Hessian, so nearly collinear features can keep
-      it from converging.
+      changes no coefficient by more than ``tol`` before it has taken ``max_iter``
+      steps, by default statsmodels' 1e-8 and 35; statsmodels reports a fit that
+      takes all ``max_iter`` steps as not converged. A fit whose features separate
+      the labels doesn't converge. It has no step halving, and statsmodels adds
+      only an absolute ridge of 1e-10 to the Hessian, so nearly collinear features
+      can keep it from converging.
 
     Either way, with ``check_separation``, whether the features separate the labels,
     even in part, is checked by linear programming (:func:`_separates`), and a fit
@@ -439,8 +449,12 @@ def _fit_logistic(
 
     With a penalty the fit is scikit-learn's L-BFGS on summed log loss + ``penalty`` /
     2 * sum(coef ** 2), with the intercept unpenalized (scikit-learn's ``C`` is
-    ``1 / penalty``); ``tol`` (default 1e-8) is its gradient tolerance and
-    ``max_iter`` (default 50) its iteration limit.
+    ``1 / penalty``). ``max_iter`` is its iteration limit and ``tol`` its tolerance on
+    the gradient of that objective divided by the number of rows, by default 1000
+    and 1e-8 (:data:`_RIDGE_FIT_KWARGS`) rather than scikit-learn's looser defaults.
+    It has converged when SciPy's L-BFGS-B stops normally, on ``tol`` or on its fixed
+    tolerance on the change in the objective; scikit-learn warns otherwise, when the
+    fit runs out of iterations or its line search fails.
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
@@ -456,7 +470,8 @@ def _fit_logistic(
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, whether the features separate the labels (``separated``: None
-        if that couldn't be checked, False if it wasn't), the number of rows with a
+        if that couldn't be checked, False if they don't or it wasn't checked, with
+        a penalty or without ``check_separation``), the number of rows with a
         fitted probability numerically 0 or 1 (``n_saturated``), and statsmodels'
         results without a penalty (``result``, else None); only ``keep``, ``n``,
         ``n_mutated``, and ``error``, the message, when the fit raised numpy's
@@ -527,7 +542,20 @@ def _solve_logistic(
     :return: The intercept and coefficients, whether the fit converged, and
         statsmodels' results (None with a penalty).
     """
-    if penalty == 0 and unpenalized_method == "fit_regularized":
+    if penalty > 0:
+        settings = {
+            **_RIDGE_FIT_KWARGS,
+            **({"max_iter": max_iter} if max_iter is not None else {}),
+            **({"tol": tol} if tol is not None else {}),
+        }
+        with warnings.catch_warnings(record=True) as caught:
+            # scikit-learn warns when SciPy's L-BFGS-B doesn't stop normally.
+            warnings.simplefilter("always", ConvergenceWarning)
+            fit = LogisticRegression(C=1.0 / penalty, **settings).fit(z, y)
+        converged = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
+        return np.r_[fit.intercept_, fit.coef_[0]], converged, None
+
+    if unpenalized_method == "fit_regularized":
         # Without max_iter or tol, statsmodels' own defaults, as Gnocchi used.
         limits = {
             **({"maxiter": max_iter} if max_iter is not None else {}),
@@ -536,25 +564,13 @@ def _solve_logistic(
         result = sm.Logit(y, exog).fit_regularized(
             method="l1", alpha=0.0, disp=False, **limits
         )
-    elif penalty == 0:
-        result = sm.Logit(y, exog).fit(
-            method="newton",
-            maxiter=_MAX_ITER if max_iter is None else max_iter,
-            tol=_TOL if tol is None else tol,
-            disp=False,
-            warn_convergence=False,
-        )
     else:
-        max_iter = _MAX_ITER if max_iter is None else max_iter
-        fit = LogisticRegression(
-            C=1.0 / penalty,
-            tol=_TOL if tol is None else tol,
-            max_iter=max_iter,
-        ).fit(z, y)
-        return (
-            np.r_[fit.intercept_, fit.coef_[0]],
-            bool(fit.n_iter_[0] < max_iter),
-            None,
+        limits = {
+            **({"maxiter": max_iter} if max_iter is not None else {}),
+            **({"tol": tol} if tol is not None else {}),
+        }
+        result = sm.Logit(y, exog).fit(
+            method="newton", disp=False, warn_convergence=False, **limits
         )
 
     return np.asarray(result.params), bool(result.mle_retvals["converged"]), result
@@ -604,9 +620,17 @@ def _check_penalties(penalties: List[float]) -> None:
     # np.array([0.0]) is falsy.
     if len(penalties) == 0:
         raise ValueError("No ridge penalties were given.")
-    bad = [p for p in penalties if not (np.isfinite(p) and p >= 0)]
+    bad = [
+        p
+        for p in penalties
+        if isinstance(p, bool)
+        or not isinstance(p, numbers.Real)
+        or not (np.isfinite(p) and p >= 0)
+    ]
     if bad:
-        raise ValueError(f"Ridge penalties must be finite and at least 0, not {bad}.")
+        raise ValueError(
+            f"Ridge penalties must be numbers, finite and at least 0, not {bad}."
+        )
 
 
 def fit_regional_mutation_rate_models(
@@ -631,8 +655,9 @@ def fit_regional_mutation_rate_models(
     Gaussian prior on the coefficients of the standardized features. Every context
     gets the same prior, so a context with fewer rows is shrunk more, and a penalty
     chosen by :func:`tune_regional_mutation_rate_penalty` from fits on part of the
-    rows applies as is to a fit on all of them. A per-row penalty would shrink a fit
-    on all the rows about twice as much as the two-fold tuning fits it was chosen on.
+    rows applies as is to a fit on all of them. A per-row penalty chosen on two-fold
+    tuning fits would instead be about twice the best per-row penalty for the fit on
+    all the rows.
 
     ``ht`` is read twice, once to check its rows and once to collect them to the
     driver, so checkpoint it first if it is expensive to compute. Each context is fit
@@ -707,14 +732,10 @@ def fit_regional_mutation_rate_models(
             )
         elif not model["converged"]:
             logger.warning(
-                "The model fit for %s did not converge%s.",
+                "The model fit for %s did not converge: it may need more iterations"
+                " (max_iter)%s.",
                 context,
-                (
-                    ""
-                    if ridge_penalty
-                    else ": it may need more iterations, or its features may be"
-                    " collinear"
-                ),
+                "" if ridge_penalty else ", or its features may be collinear",
             )
         if model["separated"] is None:
             logger.warning(
@@ -777,7 +798,9 @@ def screen_regional_mutation_rate_features(
     driver in one pass.
 
     A fit that doesn't converge has a missing ``coef``, ``se``, and ``p_value``, so a
-    cutoff on the p-value never selects it; these fits are counted in a warning. With
+    cutoff on the p-value never selects it; these fits are counted in a warning.
+    Gnocchi's screen kept such a fit's p-value, though SLSQP rarely stops abnormally
+    on one feature. With
     ``"newton"`` that includes a feature that separates the labels; with
     ``"fit_regularized"`` such a fit usually converges, with a large standard error,
     since the screen, like Gnocchi's, doesn't check for separation.
@@ -806,16 +829,17 @@ def screen_regional_mutation_rate_features(
         (``n``) and of mutated rows among them (``n_mutated``), both int32, and whether
         the fit converged (``converged``, bool). Its ``features`` global is the
         features screened, a dict of context to list; a single list in ``ht``'s
-        ``features`` global is recorded for each context the rows have.
+        ``features`` global is recorded for each context the rows have, including any
+        none of whose rows has a label.
     """
     _check_unpenalized_method(unpenalized_method)
     _check_training_fields(ht, ["label", "context", "x"])
     # Rows missing some features are kept: each feature is fit on the rows where it
-    # is defined.
-    ht = ht.filter(
-        hl.is_defined(ht.label) & hl.is_defined(ht.context) & hl.is_defined(ht.x)
-    )
-    features = _check_training_rows(ht)
+    # is defined. With one feature list, a context none of whose rows is used is
+    # still listed, so it is counted in the warning.
+    used = hl.is_defined(ht.label) & hl.is_defined(ht.context) & hl.is_defined(ht.x)
+    features = _check_training_rows(ht, used)
+    ht = ht.filter(used)
     repeated = {
         c: sorted({f for f in fs if fs.count(f) > 1}) for c, fs in features.items()
     }
@@ -924,7 +948,7 @@ def screen_regional_mutation_rate_features(
 
 def tune_regional_mutation_rate_penalty(
     ht: hl.Table,
-    penalties: List[float],
+    penalties: Iterable[float],
     max_iter: Optional[int] = None,
     tol: Optional[float] = None,
     unpenalized_method: str = "fit_regularized",
@@ -938,7 +962,9 @@ def tune_regional_mutation_rate_penalty(
     are collected to the driver in one pass. The penalty is a total for each context's
     training rows (see :func:`fit_regional_mutation_rate_models`), so the penalty chosen
     from these fits applies as is to the fit on all the rows. Fits that don't converge
-    are counted, with their penalties, in a warning and still scored. Contexts and folds
+    are counted, with their penalties, in a warning and still scored; at a penalty of
+    0 that includes fits whose features separate the labels, which the fit checks
+    (see :func:`fit_regional_mutation_rate_models`). Contexts and folds
     with no model are logged, saying when that is because there are fewer than two
     folds, as when only one chromosome has features, and so are contexts and folds with
     no held-out rows, which aren't fit. A context and fold whose fit raises numpy's
@@ -1093,12 +1119,17 @@ def choose_regional_mutation_rate_penalty(
     penalties as the mean loss per held-out row does.
 
     A penalty with a tuning fit that didn't converge isn't chosen, with a warning:
-    that fit was scored wherever its steps stopped, and the final fit at that penalty
-    would likely not converge either, so :func:`regional_mutation_rate_expr` would
-    skip its model by default. If every penalty has one, they are all compared, with
-    a warning. A warning is also logged when the chosen penalty is at either end of
-    those compared, since the best one may then lie outside them (except below a
-    penalty of 0).
+    that fit was scored wherever its steps stopped. At a penalty of 0 that includes
+    fits whose features separate the labels, which the fit marks not converged (see
+    :func:`fit_regional_mutation_rate_models`), so a penalty of 0 isn't chosen when
+    a context's features separate its labels. The whole penalty is skipped, not just
+    that context and fold: the final fit of that context at that penalty would likely
+    not converge either, so :func:`regional_mutation_rate_expr` would skip its model
+    by default, and leaving out only that context and fold would let the others
+    choose such a penalty for it. If every penalty has one, they are all compared,
+    with a warning. A warning is also logged when the chosen penalty is at either end
+    of those compared, since the best one may then lie outside them (except below a
+    penalty of 0); a skipped penalty beyond it doesn't count.
 
     Each tuning fit is on the rows outside its fold, about half of them with two
     folds. The penalty is a total for each context's training rows (see
@@ -1111,9 +1142,11 @@ def choose_regional_mutation_rate_penalty(
 
     :param ht: Held-out log loss per penalty, with whether each fit converged
         (:func:`tune_regional_mutation_rate_penalty`).
-    :param default_penalty: Penalty returned, with a warning, when ``ht`` is empty.
+    :param default_penalty: Penalty returned, as a float, with a warning, when ``ht``
+        is empty; finite and at least 0.
     :return: Chosen ridge penalty, on the summed log loss of each context's rows.
     """
+    _check_penalties([default_penalty])
     rows = ht.aggregate(
         hl.agg.group_by(
             ht.penalty,
@@ -1133,7 +1166,7 @@ def choose_regional_mutation_rate_penalty(
             "No held-out rows to score the ridge penalties on; using %s.",
             default_penalty,
         )
-        return default_penalty
+        return float(default_penalty)
 
     tried = sorted(rows)
     # The scored set holds each (context, fold, n_test) once, so a repeated row

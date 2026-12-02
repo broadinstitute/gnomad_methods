@@ -12,9 +12,8 @@ average window, and it is then normalized so that its expected-weighted mean ove
 set of sites is 1 in each context.
 
 The training rows are collected to the driver in one pass, and each context's model
-is fit there by statsmodels, by default with the call Gnocchi made
-(``Logit.fit_regularized(method="l1", alpha=0)``). The fitted models are applied to
-every window in Hail.
+is fit there by scikit-learn's Newton solver. The fitted models are applied to every
+window in Hail.
 
 The functions are used in this order:
 
@@ -34,7 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import hail as hl
 import numpy as np
 import scipy.optimize
-import statsmodels.api as sm
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import LogisticRegression
 
 logging.basicConfig(
     format="%(asctime)s (%(name)s %(lineno)s): %(message)s",
@@ -73,16 +73,6 @@ Margin above which a row counts as separated in :func:`_separates`.
 
 The margins are on the standardized features, with each coefficient in [-1, 1]:
 separated rows get margins of about 1, and the rest are 0 to rounding.
-"""
-
-_UNPENALIZED_METHODS = ("fit_regularized", "newton")
-"""
-statsmodels fits available for the models.
-
-``"fit_regularized"`` is the call Gnocchi made, ``Logit.fit_regularized(method="l1",
-alpha=0)``: an L1 fit with no penalty, by SciPy's SLSQP, so close to the maximum
-likelihood fit. ``"newton"`` is ``Logit.fit(method="newton")``. See
-:func:`_fit_logistic`.
 """
 
 
@@ -314,169 +304,101 @@ def _separates(y: np.ndarray, exog: np.ndarray) -> Optional[bool]:
     return bool((a @ result.x).max() > _SEPARATION_MARGIN)
 
 
-def _check_unpenalized_method(unpenalized_method: str) -> None:
-    """
-    Check that ``unpenalized_method`` is one of :data:`_UNPENALIZED_METHODS`.
-
-    :param unpenalized_method: statsmodels fit for unpenalized models.
-    :return: None.
-    """
-    if unpenalized_method not in _UNPENALIZED_METHODS:
-        raise ValueError(
-            f"unpenalized_method must be one of {_UNPENALIZED_METHODS}, not"
-            f" {unpenalized_method!r}."
-        )
-
-
 def _fit_logistic(
-    y: np.ndarray,
-    x: np.ndarray,
-    max_iter: Optional[int] = None,
-    tol: Optional[float] = None,
-    unpenalized_method: str = "fit_regularized",
+    y: np.ndarray, x: np.ndarray, max_iter: int, tol: float
 ) -> Optional[Dict[str, Any]]:
     """
     Fit a logistic model of the labels on the standardized features, on the driver.
 
     Features with a single value carry no information and can't be standardized, so
     they are left out; the others are standardized with their mean and standard
-    deviation (ddof=0). The fit is by statsmodels, with ``unpenalized_method``:
+    deviation (ddof=0). The fit is scikit-learn's Newton solver
+    (:func:`_solve_logistic`).
 
-    - ``"fit_regularized"``, the call Gnocchi made for its screen and models:
-      ``Logit.fit_regularized(method="l1", alpha=0)``, an L1 fit with no penalty by
-      SciPy's SLSQP. It stops when a step changes the loss by less than its
-      accuracy, at a gradient of about 1e-6, so it is close to, but not exactly, the
-      maximum likelihood fit. See Gnocchi's `screen
-      <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L49>`_
-      and Ruchit Panchal's `refit of the models
-      <https://github.com/Ruchit10/gene_deserts/blob/ce4fedb8e09c91857b1334749cdf80b17ddfaa76/regional_corrections/generate_context_models.py#L262>`_;
-      Gnocchi's own model fitting code isn't published, but its saved models are
-      fits of this kind. ``max_iter`` and ``tol`` are
-      SLSQP's iteration limit and accuracy, by default statsmodels' 1000 and 1e-10, as
-      Gnocchi used. SLSQP can stop normally even when the features separate the
-      labels and the loss has no minimum.
-    - ``"newton"``: ``Logit.fit(method="newton")`` from 0. It has converged when a step
-      changes no coefficient by more than ``tol`` before it has taken ``max_iter``
-      steps, by default statsmodels' 1e-8 and 35; statsmodels reports a fit that
-      takes all ``max_iter`` steps as not converged. A fit whose features separate
-      the labels doesn't converge. It has no step halving, and statsmodels adds
-      only an absolute ridge of 1e-10 to the Hessian, so nearly collinear features
-      can keep it from converging.
-
-    Either way, whether the features separate the labels, even in part, is checked
-    by linear programming (:func:`_separates`), and a fit whose features separate
-    them is reported not converged.
-
-    After either fit, statsmodels also inverts the Hessian for standard errors, which
-    the models don't use. On exactly collinear features that can fail, depending on
-    rounding in the platform's linear algebra library and so on the row order, and
-    raise numpy's LinAlgError, so the fit is left out even when it worked: on 300
-    random orders of 2,000 such rows on macOS, 10 ``"fit_regularized"`` and 16
-    ``"newton"`` fits raised, and 32 more ``"newton"`` fits didn't converge.
+    Whether the features separate the labels, even in part, is checked by linear
+    programming (:func:`_separates`). If they do, the log loss has no minimum, and
+    the solver can stop anywhere, even without a warning, so the fit is reported not
+    converged.
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :param max_iter: Maximum number of iterations, or None for the default of the
-        fit used. Default is None.
-    :param tol: Convergence tolerance, or None for the default of the fit used.
-        Default is None.
-    :param unpenalized_method: statsmodels fit, one of
-        :data:`_UNPENALIZED_METHODS`. Default is ``"fit_regularized"``.
+    :param max_iter: Maximum number of Newton iterations.
+    :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
         ``converged``, whether the features separate the labels (``separated``, None
-        if that couldn't be checked), the number of rows with a fitted probability
-        numerically 0 or 1 (``n_saturated``), and statsmodels' results
-        (``result``); only ``keep``, ``n``, ``n_mutated``, and ``error``, the
-        message, when the fit raised numpy's LinAlgError (a singular or non-finite
-        Hessian); or None when the rows have one label or no feature varies.
+        if that couldn't be checked), and the number of rows with a fitted
+        probability numerically 0 or 1 (``n_saturated``); or None when the rows have
+        one label or no feature varies.
     """
     keep = _varying_features(y, x)
     if keep is None:
         return None
-    n = len(y)
-    n_mutated = int(round(y.sum()))
     x = x[:, keep]
     mean = x.mean(axis=0)
     sd = np.sqrt(((x - mean) ** 2).mean(axis=0))
     z = (x - mean) / sd
-    exog = np.c_[np.ones(n), z]
-    with warnings.catch_warnings():
-        # Non-convergence is reported by the caller.
-        warnings.simplefilter("ignore")
-        try:
-            beta, converged, result = _solve_logistic(
-                y, exog, max_iter, tol, unpenalized_method
-            )
-        except np.linalg.LinAlgError as error:
-            # A singular or non-finite Hessian, usually when statsmodels inverts it
-            # for standard errors after the fit. The callers leave the fit out, as
-            # Gnocchi's screen and Ruchit's refits did.
-            return {"keep": keep, "n": n, "n_mutated": n_mutated, "error": str(error)}
-    p = _expit(beta[0] + z @ beta[1:])
-    separated = _separates(y, exog)
+    intercept, coefs, converged = _solve_logistic(y, z, max_iter, tol)
+    separated = _separates(y, np.c_[np.ones(len(y)), z])
+    p = _expit(intercept + z @ coefs)
 
     return {
         "keep": keep,
         "mean": mean.tolist(),
         "sd": sd.tolist(),
-        "intercept": float(beta[0]),
-        "coefs": beta[1:].tolist(),
-        "n": n,
-        "n_mutated": n_mutated,
+        "intercept": intercept,
+        "coefs": coefs.tolist(),
+        "n": len(y),
+        "n_mutated": int(round(y.sum())),
         "converged": converged and not separated,
         "separated": separated,
         "n_saturated": int(
             np.sum((p < _SATURATED_PROBABILITY) | (p > 1 - _SATURATED_PROBABILITY))
         ),
-        "result": result,
     }
 
 
 def _solve_logistic(
-    y: np.ndarray,
-    exog: np.ndarray,
-    max_iter: Optional[int],
-    tol: Optional[float],
-    unpenalized_method: str,
-) -> Tuple[np.ndarray, bool, Any]:
+    y: np.ndarray, z: np.ndarray, max_iter: int, tol: float
+) -> Tuple[float, np.ndarray, bool]:
     """
-    Fit the coefficients of a logistic model with the fit :func:`_fit_logistic` picks.
+    Fit a logistic model with scikit-learn's Newton solver.
+
+    The fit is ``LogisticRegression(solver="newton-cholesky")`` with no penalty
+    (``C`` infinite), the maximum likelihood fit. Gnocchi's `screen
+    <https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L49>`_
+    and Ruchit Panchal's `refit of the models
+    <https://github.com/Ruchit10/gene_deserts/blob/ce4fedb8e09c91857b1334749cdf80b17ddfaa76/regional_corrections/generate_context_models.py#L262>`_
+    called statsmodels' ``Logit.fit_regularized(method="l1", alpha=0)``, an L1 fit
+    with no penalty by SciPy's SLSQP, which stops close to the same fit; Gnocchi's
+    own model fitting code isn't published.
+
+    ``tol`` applies to the largest component of the gradient of the mean log loss.
+    The fit has converged unless scikit-learn warns that it ran out of iterations or
+    its line search failed. On exactly collinear features the Newton step can't be
+    solved, and scikit-learn finishes the fit with L-BFGS, whose predictions are
+    still right.
 
     :param y: 0/1 labels.
-    :param exog: Standardized feature matrix with a leading column of ones.
-    :param max_iter: Maximum number of iterations, or None for the fit's default.
-    :param tol: Convergence tolerance, or None for the fit's default.
-    :param unpenalized_method: statsmodels fit.
-    :return: The intercept and coefficients, whether the fit converged, and
-        statsmodels' results.
+    :param z: Standardized feature matrix.
+    :param max_iter: Maximum number of Newton iterations.
+    :param tol: Convergence tolerance.
+    :return: The intercept, the coefficients, and whether the fit converged.
     """
-    if unpenalized_method == "fit_regularized":
-        # Without max_iter or tol, statsmodels' own defaults, as Gnocchi used.
-        limits = {
-            **({"maxiter": max_iter} if max_iter is not None else {}),
-            **({"acc": tol} if tol is not None else {}),
-        }
-        result = sm.Logit(y, exog).fit_regularized(
-            method="l1", alpha=0.0, disp=False, **limits
-        )
-    else:
-        limits = {
-            **({"maxiter": max_iter} if max_iter is not None else {}),
-            **({"tol": tol} if tol is not None else {}),
-        }
-        result = sm.Logit(y, exog).fit(
-            method="newton", disp=False, warn_convergence=False, **limits
-        )
+    with warnings.catch_warnings(record=True) as caught:
+        # Record every warning, so none is printed; non-convergence is reported by
+        # the caller.
+        warnings.simplefilter("always")
+        fit = LogisticRegression(
+            C=np.inf, solver="newton-cholesky", max_iter=max_iter, tol=tol
+        ).fit(z, y)
+    converged = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
 
-    return np.asarray(result.params), bool(result.mle_retvals["converged"]), result
+    return float(fit.intercept_[0]), fit.coef_[0], converged
 
 
 def fit_regional_mutation_rate_models(
-    ht: hl.Table,
-    max_iter: Optional[int] = None,
-    tol: Optional[float] = None,
-    unpenalized_method: str = "fit_regularized",
+    ht: hl.Table, max_iter: int = 100, tol: float = 1e-8
 ) -> hl.Table:
     """
     Fit a logistic regional mutation rate model for each context.
@@ -490,76 +412,57 @@ def fit_regional_mutation_rate_models(
 
     ``ht`` is read twice, once to check its rows and once to collect them to the
     driver, so checkpoint it first if it is expensive to compute. Each context is fit
-    on the driver by statsmodels (:func:`_fit_logistic`), by default with Gnocchi's
-    ``Logit.fit_regularized(method="l1", alpha=0)``. Features that separate the
-    labels, even in part, leave the loss without a minimum, though SLSQP can still
-    stop normally. So each fit is checked for separation by linear programming, as
-    in R's detectseparation package, and a fit whose features separate the labels
-    is marked not converged, whichever method fit it. Fitted probabilities
-    numerically 0 or 1 are logged, as R's glm.fit warns, without changing
-    ``converged``. ``"newton"`` may also not converge on collinear or nearly
-    collinear features, though its predictions are right. A fit that raises numpy's
-    LinAlgError (a singular or non-finite Hessian) leaves its context without a
-    model, as Ruchit's refits did. Contexts with no model, features left out because
-    they are constant, fits that raise, and fits that don't converge are logged
-    (:func:`_log_model_fits`).
-    Feature values must be finite and labels 0 or 1: anything else raises an error.
+    on the driver by scikit-learn's Newton solver (:func:`_fit_logistic`). Features
+    that separate the labels, even in part, leave the loss without a minimum, so
+    each fit is checked for separation by linear programming, as in R's
+    detectseparation package, and marked not converged if its features separate the
+    labels. Contexts with no model, features left out because they are constant,
+    fits that don't converge, and fitted probabilities numerically 0 or 1 (as R's
+    glm.fit warns) are logged (:func:`_log_model_fits`). Feature values must be
+    finite and labels 0 or 1: anything else raises an error.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of iterations of each fit, or None for the
-        default of the fit used (see :func:`_fit_logistic`). Default is None.
-    :param tol: Convergence tolerance of each fit, or None for the default of the fit
-        used (see :func:`_fit_logistic`). Default is None.
-    :param unpenalized_method: statsmodels fit:
-        ``"fit_regularized"``, Gnocchi's, or ``"newton"``. Default is
-        ``"fit_regularized"``.
+    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100,
+        scikit-learn's.
+    :param tol: Convergence tolerance of each fit, on the largest component of the
+        gradient of the mean log loss. Default is 1e-8: scikit-learn's default of
+        1e-4 left linear predictors up to 0.005 from the optimum on synthetic contexts
+        shaped like gnomad-constraint's training rows, for one or two more
+        iterations.
     :return: Table keyed by ``context`` with one row per modeled context: the kept
         ``features``, their training ``mean`` and ``sd``, ``coefs``, ``intercept``,
         ``ave`` (the predicted probability with every feature at its mean),
         ``n_mutated`` and ``n_background`` (rows of each label), and ``converged``
         (see :data:`MODELS_HT_SCHEMA`).
     """
-    _check_unpenalized_method(unpenalized_method)
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
     rows = _collect_context_rows(ht)
-    models, failed = {}, {}
+    models = {}
     for context, features in context_features.items():
         r = rows.get(context)
-        model = (
-            _fit_logistic(r.label, r.x, max_iter, tol, unpenalized_method)
-            if r
-            else None
-        )
-        if model is None:
-            continue
-        if "error" in model:
-            failed[context] = model["error"]
-            continue
-        # statsmodels' results hold a copy of the context's rows; they aren't needed.
-        del model["result"]
-        models[context] = {**model, "features": [features[i] for i in model["keep"]]}
-    _log_model_fits(context_features, models, failed)
+        model = _fit_logistic(r.label, r.x, max_iter, tol) if r else None
+        if model is not None:
+            models[context] = {
+                **model,
+                "features": [features[i] for i in model["keep"]],
+            }
+    _log_model_fits(context_features, models)
 
     return _models_ht(models)
 
 
 def _log_model_fits(
-    context_features: Dict[str, List[str]],
-    models: Dict[str, Dict[str, Any]],
-    failed: Dict[str, str],
+    context_features: Dict[str, List[str]], models: Dict[str, Dict[str, Any]]
 ) -> None:
     """
     Log each context with no model, and each model's constant features and problems.
 
     :param context_features: Features of each context that was to be modeled.
     :param models: Model of each modeled context, from :func:`_fit_logistic`.
-    :param failed: Error message of each context whose fit raised LinAlgError.
     :return: None.
     """
     for context, features in context_features.items():
-        if context in failed:
-            continue
         model = models.get(context)
         if model is None:
             logger.info(
@@ -579,8 +482,8 @@ def _log_model_fits(
             )
         elif not model["converged"]:
             logger.warning(
-                "The model fit for %s did not converge: it may need more iterations,"
-                " or its features may be collinear.",
+                "The model fit for %s did not converge: it may need more iterations"
+                " (max_iter).",
                 context,
             )
         if model["separated"] is None:
@@ -594,12 +497,6 @@ def _log_model_fits(
                 context,
                 model["n_saturated"],
             )
-    if failed:
-        logger.warning(
-            "The model fits of these contexts raised LinAlgError (a singular or"
-            " non-finite Hessian), so they have no model: %s.",
-            ", ".join(f"{c} ({e})" for c, e in failed.items()),
-        )
     logger.info("%d of %d contexts modeled.", len(models), len(context_features))
 
 

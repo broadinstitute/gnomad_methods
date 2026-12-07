@@ -542,13 +542,41 @@ class TestFitRegionalMutationRateModels:
             list(_predict(without_c, x[:, :2])), rel=1e-5
         )
 
+    def test_collinear_fallback_that_runs_out_of_iterations(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test a fallback to L-BFGS that runs out of iterations.
+
+        L-BFGS gets the iterations Newton's method left of ``max_iter``, here too few,
+        so the fit is not converged, and the fallback's warning doesn't say its
+        predictions are right.
+        """
+        rows = [{**r, "c": 2 * r["a"] + 1} for r in _training_rows()]
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(rows, {"AAA": ["a", "b", "c"]}), max_iter=3
+                )
+            )["AAA"]
+        messages = _warnings(caplog)
+        assert not model.converged
+        assert any("AAA did not converge" in m for m in messages)
+        fallback = [m for m in messages if m.startswith("AAA: scikit-learn's Newton")]
+        assert fallback == [
+            "AAA: scikit-learn's Newton solver hit a singular Hessian (collinear"
+            " features), so the fit was finished with L-BFGS."
+        ]
+
     def test_near_duplicate_features_converge(self) -> None:
         """
         Test that a feature duplicated up to tiny noise still converges.
 
         ``b`` is ``a`` plus noise with sd 1e-6, so the Hessian is nearly singular.
         statsmodels' Newton's method, which fit these models before, kept moving
-        along the near-null direction and didn't converge.
+        along the near-null direction and didn't converge. The predictions must match
+        those of the same fit with ``b - a`` rescaled, which spans the same features
+        without the near-duplicate, since a wrong fit can also be marked converged.
         """
         rng = np.random.default_rng(0)
         a, c = rng.normal(size=5000), rng.normal(size=5000)
@@ -569,6 +597,18 @@ class TestFitRegionalMutationRateModels:
             fit_regional_mutation_rate_models(_prepared(rows, ["a", "b", "c"]))
         )["AAA"]
         assert model.converged
+        reference_rows = [{**r, "b": (r["b"] - r["a"]) * 1e6} for r in rows]
+        reference = _models(
+            fit_regional_mutation_rate_models(
+                _prepared(reference_rows, ["a", "b", "c"])
+            )
+        )["AAA"]
+        _, x = _arrays(rows, ["a", "b", "c"])
+        _, reference_x = _arrays(reference_rows, ["a", "b", "c"])
+        assert reference.converged
+        assert list(_predict(model, x)) == pytest.approx(
+            list(_predict(reference, reference_x)), rel=1e-5
+        )
 
     @pytest.mark.parametrize("separation", ["partial", "complete"])
     def test_separated_labels(
@@ -723,6 +763,30 @@ class TestFitRegionalMutationRateModels:
         for field in ["mean", "sd", "coefs"]:
             assert model[field] == pytest.approx(expected[field])
 
+    def test_feature_differing_by_rounding_is_left_out(self) -> None:
+        """
+        Test that a feature whose values differ only by rounding is left out.
+
+        ``c`` is 0.3 in most rows and ``0.1 + 0.2`` (0.30000000000000004) in ten
+        non-mutated ones. Standardized, it would be an indicator of those ten rows,
+        which separates the labels in part and leaves the fit not converged.
+        """
+        rows = _training_rows()
+        background = [i for i, r in enumerate(rows) if r["y"] == 0][:10]
+        rows = [
+            {**r, "c": 0.1 + 0.2 if i in background else 0.3}
+            for i, r in enumerate(rows)
+        ]
+        model = _models(
+            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b", "c"]}))
+        )["AAA"]
+        expected = _models(
+            fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+        )["AAA"]
+        assert model.features == ["a", "b"]
+        assert model.converged
+        assert model.coefs == pytest.approx(expected.coefs)
+
     def test_nearly_constant_feature(self) -> None:
         """
         Test that a feature that varies little next to its mean gets its exact sd.
@@ -788,6 +852,25 @@ class TestFitRegionalMutationRateModels:
             )
         assert sorted(models) == ["AAA"]
         assert any("No model for ACG" in r.getMessage() for r in caplog.records)
+
+    def test_context_missing_from_the_features_dict_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a context with rows but no entry in the features dict is logged.
+
+        Its rows have no features, so they are dropped and it gets no model.
+        """
+        rows = _training_rows() + _training_rows(n=200, seed=1, context="ACG")
+        with caplog.at_level(logging.WARNING):
+            models = _models(
+                fit_regional_mutation_rate_models(_prepared(rows, {"AAA": ["a", "b"]}))
+            )
+        assert sorted(models) == ["AAA"]
+        assert _warnings(caplog) == [
+            "No model for ACG: they have training rows but no entry in the features"
+            " dict."
+        ]
 
     @pytest.mark.parametrize(
         "case", ["no_mutated", "no_background", "no_varying_feature"]
@@ -2027,10 +2110,13 @@ class TestRegionalMutationRateExpr:
 
         With None, its rate is left missing, while a context without a model still
         gets 1.0. A fill of 0.0 catches a truthiness check on the argument, which
-        would leave the rate missing.
+        would leave the rate missing. A window missing every model's features has no
+        rates, whatever the fill.
         """
-        features_ht = _features_ht([(1, 1001, 1.0, None)])
-        rates = _rates(features_ht, _models_ht(), ["ACG", "AAA", "CCC"], fill)[1]
+        features_ht = _features_ht([(1, 1001, 1.0, None), (1001, 2001, None, None)])
+        all_rates = _rates(features_ht, _models_ht(), ["ACG", "AAA", "CCC"], fill)
+        rates = all_rates[1]
+        assert all_rates[1001] is None
         assert rates["ACG"] == fill
         assert rates["AAA"] == pytest.approx(_expit(0.5) / 0.6)
         assert rates["CCC"] == 1.0

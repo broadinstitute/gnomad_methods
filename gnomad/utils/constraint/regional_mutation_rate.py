@@ -68,6 +68,16 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
 
+_CONSTANT_RTOL = 1e-12
+"""
+Relative spread at or below which a feature counts as constant in a context's rows.
+
+A feature whose values differ only by floating-point rounding, e.g. 0.3 and
+``0.1 + 0.2``, would otherwise be standardized into an indicator of the few rows that
+differ, which can separate the labels. Rounding of a few operations is about 1e-16
+relative, so this leaves room for many while staying far below any real variation.
+"""
+
 _SEPARATION_MARGIN = 1e-6
 """
 Margin above which a row counts as separated in :func:`_separates`.
@@ -185,7 +195,8 @@ def _complete_training_rows(
     :return: ``ht`` without incomplete rows, and the features of each context, from
         its ``features`` global. With one list for every context, the contexts are
         those of every row, so a context none of whose rows is complete is still
-        listed, and gets no model.
+        listed, and gets no model. With a dict, a context that has rows but no entry
+        has no features, so its rows are incomplete; it isn't listed, and is logged.
     """
     missing = [f for f in fields if f not in ht.row]
     if "features" not in ht.globals:
@@ -231,6 +242,16 @@ def _complete_training_rows(
         # With one list for every context, model each context the rows have,
         # including any whose rows are all incomplete, so it is logged.
         features = {c: features for c in sorted(rows.contexts - {None})}
+    else:
+        # prepare_regional_mutation_rate_training_ht leaves x missing for a context
+        # not in the dict, so its rows were dropped above.
+        unlisted = sorted(rows.contexts - {None} - set(features))
+        if unlisted:
+            logger.warning(
+                "No model for %s: they have training rows but no entry in the"
+                " features dict.",
+                ", ".join(unlisted),
+            )
 
     return ht, {c: list(f) for c, f in features.items()}
 
@@ -280,11 +301,16 @@ def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :return: Positions of the features with more than one value, or None when the
-        rows have one label or no feature varies.
+    :return: Positions of the features that vary by more than :data:`_CONSTANT_RTOL`
+        of their largest absolute value, or None when the rows have one label or no
+        feature varies.
     """
     n_mutated = int(round(y.sum()))
-    keep = [i for i in range(x.shape[1]) if len(y) and x[:, i].min() < x[:, i].max()]
+    if not len(y):
+        return None
+    low, high = x.min(axis=0), x.max(axis=0)
+    varies = high - low > _CONSTANT_RTOL * np.maximum(np.abs(low), np.abs(high))
+    keep = [i for i in range(x.shape[1]) if varies[i]]
 
     return keep if keep and 0 < n_mutated < len(y) else None
 
@@ -336,8 +362,9 @@ def _fit_logistic(
     Fit a logistic model of the labels on the standardized features, on the driver.
 
     Features with a single value carry no information and can't be standardized, so
-    they are left out; the others are standardized with their mean and standard
-    deviation (ddof=0). The fit is scikit-learn's Newton solver
+    they are left out, as are features whose values differ only by rounding
+    (:func:`_varying_features`); the others are standardized with their mean and
+    standard deviation (ddof=0). The fit is scikit-learn's Newton solver
     (:func:`_solve_logistic`).
 
     Whether the features separate the labels, even in part, is checked by linear
@@ -347,7 +374,8 @@ def _fit_logistic(
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
@@ -405,19 +433,20 @@ def _solve_logistic(
     The solver stops when the largest component of the gradient of the mean log loss
     is at most ``tol``, and so is half the squared Newton decrement. When a Newton
     step fails, scikit-learn warns that it will "resort to lbfgs" and finishes the
-    fit with L-BFGS, with ``tol`` on the gradient: on a singular or ill-conditioned
-    Hessian (a ``LinAlgWarning``; collinear features), and on a failed line search or
-    a Hessian with many negative values (a ``ConvergenceWarning``). Those warnings
-    only announce the fallback, so the fit has converged unless scikit-learn also
-    warns that it ran out of iterations, or that L-BFGS failed. After a fallback on
-    collinear features the predictions are right, but the collinear features'
-    coefficients aren't identifiable. A fit whose features separate the labels can
-    stop anywhere without a warning, which is why :func:`_fit_logistic` checks for
-    separation.
+    fit with L-BFGS, with ``tol`` on the gradient and the iterations ``max_iter`` has
+    left: on a singular or ill-conditioned Hessian (a ``LinAlgWarning``; collinear
+    features), and on a failed line search or a Hessian with many negative values (a
+    ``ConvergenceWarning``). Those warnings only announce the fallback, so the fit
+    has converged unless scikit-learn also warns that it ran out of iterations, or
+    that L-BFGS failed. After a fallback on collinear features that converges, the
+    predictions are right, but the collinear features' coefficients aren't
+    identifiable. A fit whose features separate the labels can stop anywhere without
+    a warning, which is why :func:`_fit_logistic` checks for separation.
 
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance.
     :return: The intercept, the coefficients, whether the fit converged, and why
         scikit-learn finished the fit with L-BFGS (None if it didn't).
@@ -453,10 +482,11 @@ def fit_regional_mutation_rate_models(
     Fit a logistic regional mutation rate model for each context.
 
     Rows missing the context, the label, or any of the features are dropped, and in
-    each context, features with a single value in the remaining rows are left out,
-    since they carry no information and can't be standardized. The features are
-    standardized with their mean and standard deviation (ddof=0), and the fit
-    minimizes the mean log loss. A site's linear predictor is
+    each context, features with a single value in the remaining rows, up to
+    floating-point rounding (:data:`_CONSTANT_RTOL`), are left out, since they carry
+    no information and can't be standardized. The features are standardized with
+    their mean and standard deviation (ddof=0), and the fit minimizes the mean log
+    loss. A site's linear predictor is
     ``intercept + sum(coefs * (x - mean) / sd)``.
 
     ``ht`` is read twice, once to check its rows and once to collect them to the
@@ -472,8 +502,11 @@ def fit_regional_mutation_rate_models(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100,
-        scikit-learn's.
+    :param max_iter: Maximum number of iterations of each fit. Default is 100,
+        scikit-learn's. After a fallback to L-BFGS, scikit-learn gives L-BFGS the
+        iterations Newton's method left, and L-BFGS needs many more than Newton's
+        method, so a context that falls back, e.g. on collinear features, may need a
+        larger value to converge.
     :param tol: Convergence tolerance of each fit, on the largest component of the
         gradient of the mean log loss (see :func:`_solve_logistic`). Default is 1e-8:
         scikit-learn's default of 1e-4 left linear predictors 0.005 to 0.03 from the
@@ -483,7 +516,9 @@ def fit_regional_mutation_rate_models(
         ``features``, their training ``mean`` and ``sd``, ``coefs``, ``intercept``,
         ``ave`` (the predicted probability with every feature at its mean),
         ``n_mutated`` and ``n_background`` (rows of each label), and ``converged``
-        (see :data:`MODELS_HT_SCHEMA`).
+        (see :data:`MODELS_HT_SCHEMA`). ``converged`` is False when the solver ran
+        out of iterations (``max_iter``), when the L-BFGS fit it fell back to failed,
+        or when the features separate the labels, even in part; each case is logged.
     """
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
     rows = _collect_context_rows(ht)
@@ -546,7 +581,7 @@ def _log_model_fits(
                 (
                     " Its predictions are right, but the collinear features'"
                     " coefficients aren't identifiable."
-                    if "collinear" in model["fallback"]
+                    if "collinear" in model["fallback"] and model["converged"]
                     else ""
                 ),
             )

@@ -718,7 +718,7 @@ def _log_model_fits(
                 separating,
                 penalty,
             )
-        elif model["separated"]:
+        if model["separated"] and not penalty:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
                 " labels, at least in part, so the loss has no minimum (the separating"
@@ -815,25 +815,27 @@ def screen_regional_mutation_rate_features(
     By default, like Gnocchi's, the screen doesn't check for separation. A feature
     that separates the labels, even in part, then gets a fit that stops wherever the
     gradient falls below ``tol``, with no warning: at the default ``tol``, on
-    contexts of up to 40,000 rows, that gives a large standard error and a p-value
-    above 0.8, but with a looser ``tol`` or more rows the p-value can be small enough
-    to select the feature. With ``check_separation``, such a fit is marked not
-    converged instead (:func:`_separates`; for one feature, an exact check of whether
-    every mutated row is on one side of every background row). A fit that doesn't
-    converge has a missing ``coef``, ``se``, and ``p_value``, so a cutoff on the
-    p-value never selects it, and a fit whose
-    standard error can't be computed, or isn't finite, has a missing ``se`` and
-    ``p_value``. A feature with a single value in a context's rows, or none, and a
-    context with no rows or whose rows all have one label, have no row. All three
-    are counted in warnings (:func:`_log_screen_fits`). Feature values must be finite
-    and labels 0 or 1, and no feature may be listed twice for a context, since its
-    rows would be fit twice: anything else raises an error. The features screened are
-    recorded, so a selection from the screen can check it was made from the features
-    it expects.
+    contexts of up to 40,000 rows, that usually gives a large standard error and a
+    p-value close to 1, but it can be small enough to select the feature, more so
+    with a looser ``tol`` or more rows. With ``check_separation``, such a fit is
+    marked not converged instead (:func:`_separates`; for one feature, an exact
+    check of whether every mutated row is on one side of every background row). A
+    fit that doesn't converge has a missing ``coef``, ``se``, and ``p_value``, so a
+    cutoff on the p-value never selects it, and a fit whose standard error can't be
+    computed, or isn't finite, has a missing ``se`` and ``p_value``. A feature with a
+    single value in a context's rows (up to rounding, :data:`_CONSTANT_RTOL`), or
+    none, and a context with no rows or whose rows all have one label, have no row.
+    All three are counted in warnings (:func:`_log_screen_fits`). Feature values must
+    be finite and labels 0 or 1, and no feature may be listed twice for a context,
+    since its rows would be fit twice: anything else raises an error. The features
+    screened are recorded, so a selection from the screen can check it was made from
+    the features it expects.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100.
+    :param max_iter: Maximum number of iterations of each fit, Newton's and any
+        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+        Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
     :param check_separation: Whether to mark a fit whose feature separates the
@@ -915,7 +917,8 @@ def _screen_feature(
 
     :param y: 0/1 labels.
     :param x: The feature's values, one per label, NaN where missing.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to mark the fit not converged if the feature
         separates the labels.
@@ -1065,7 +1068,9 @@ def tune_regional_mutation_rate_penalty(
     :param penalties: Ridge penalties to try, on the summed log loss of each
         context's training rows, each finite and at least 0: a list, numpy array, or
         other iterable. Repeats are tried once.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100.
+    :param max_iter: Maximum number of iterations of each fit, Newton's and any
+        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+        Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
     :return: Table keyed by ``penalty`` (float64), ``context`` (str), and ``fold``

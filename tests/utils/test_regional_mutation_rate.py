@@ -459,6 +459,31 @@ class TestFitRegionalMutationRateModels:
         )
         assert f"The ridge penalty ({penalty})" in messages[0]
 
+    def test_penalized_fit_of_separated_rows_not_converged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a penalized fit of separated rows that stops short is logged as both.
+
+        The penalty gives the loss a minimum, but one iteration doesn't reach it.
+        """
+        with caplog.at_level(logging.WARNING):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_separated_rows(), {"AAA": ["a", "b", "c"]}),
+                    0.3,
+                    max_iter=1,
+                )
+            )["AAA"]
+        assert not model.converged
+        messages = _warnings(caplog)
+        assert any(
+            m.startswith("AAA: its features separate the labels") for m in messages
+        )
+        assert any(
+            "AAA did not converge: it ran out of iterations" in m for m in messages
+        )
+
     @pytest.mark.parametrize("penalty", [-1.0, float("nan"), float("inf"), None, True])
     def test_fit_and_tune_reject_bad_penalties(self, penalty: float) -> None:
         """

@@ -1277,7 +1277,9 @@ def generate_sib_stats_expr(
         **{
             f"n_sib_shared_variants_{name}": hl.sum(
                 hl.agg.filter(
-                    expr,
+                    # Samples without a kept pair have missing sib_idx; group_by
+                    # would pool them into one pseudo-pair.
+                    expr & hl.is_defined(sib_ht.sib_idx),
                     hl.agg.group_by(
                         sib_ht.sib_idx,
                         hl.or_missing(
@@ -1286,8 +1288,7 @@ def generate_sib_stats_expr(
                         ),
                     ),
                 ).values()
-            )
-            for name, expr in strata.items()
+            ) for name, expr in strata.items()
         }
     )
 

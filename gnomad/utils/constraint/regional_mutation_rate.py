@@ -840,8 +840,8 @@ def screen_regional_mutation_rate_features(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of iterations of each fit, Newton's and any
-        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+    :param max_iter: Maximum number of iterations of each fit (see
+        :func:`fit_regional_mutation_rate_models` for an L-BFGS fallback's budget).
         Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
@@ -924,8 +924,7 @@ def _screen_feature(
 
     :param y: 0/1 labels.
     :param x: The feature's values, one per label, NaN where missing.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations (see :func:`_solve_logistic`).
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to mark the fit not converged if the feature
         separates the labels.
@@ -1075,8 +1074,8 @@ def tune_regional_mutation_rate_penalty(
     :param penalties: Ridge penalties to try, on the summed log loss of each
         context's training rows, each finite and at least 0: a list, numpy array, or
         other iterable. Repeats are tried once.
-    :param max_iter: Maximum number of iterations of each fit, Newton's and any
-        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+    :param max_iter: Maximum number of iterations of each fit (see
+        :func:`fit_regional_mutation_rate_models` for an L-BFGS fallback's budget).
         Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.

@@ -83,6 +83,16 @@ _SATURATED_PROBABILITY = 10 * sys.float_info.epsilon
 A fitted probability within this of 0 or 1 is numerically 0 or 1, as in R's glm.fit.
 """
 
+_CONSTANT_RTOL = 1e-12
+"""
+Relative spread at or below which a feature counts as constant in a context's rows.
+
+A feature whose values differ only by floating-point rounding, e.g. 0.3 and
+``0.1 + 0.2``, would otherwise be standardized into an indicator of the few rows that
+differ, which can separate the labels. Rounding of a few operations is about 1e-16
+relative, so this leaves room for many while staying far below any real variation.
+"""
+
 _SEPARATION_MARGIN = 1e-6
 """
 Margin above which a row counts as separated in :func:`_separates`.
@@ -236,7 +246,8 @@ def _check_rows_and_get_features(
         from every row.
     :return: The features of each context, from the ``features`` global. With one
         list for every context, the contexts are those of every row, so a context
-        none of whose rows is used is still listed, and gets no model.
+        none of whose rows is used is still listed, and gets no model. With a dict,
+        a context that has rows but no entry isn't listed, and is logged.
     """
     checks = hl.struct(
         n_not_finite=hl.agg.count_where(
@@ -266,6 +277,16 @@ def _check_rows_and_get_features(
         # With one list for every context, use each context the rows have,
         # including any whose rows are all left out, so it is logged.
         features = {c: features for c in sorted(rows.contexts - {None})}
+    else:
+        # prepare_regional_mutation_rate_training_ht leaves x missing for a context
+        # not in the dict, so none of its rows can be used.
+        unlisted = sorted(rows.contexts - {None} - set(features))
+        if unlisted:
+            logger.warning(
+                "No model for %s: they have training rows but no entry in the"
+                " features dict.",
+                ", ".join(unlisted),
+            )
 
     return {c: list(f) for c, f in features.items()}
 
@@ -284,7 +305,8 @@ def _complete_training_rows(
     :return: ``ht`` without incomplete rows, and the features of each context, from
         its ``features`` global. With one list for every context, the contexts are
         those of every row, so a context none of whose rows is complete is still
-        listed, and gets no model.
+        listed, and gets no model. With a dict, a context that has rows but no entry
+        has no features, so its rows are incomplete; it isn't listed, and is logged.
     """
     _check_training_fields(ht, fields)
     complete = (
@@ -349,11 +371,16 @@ def _varying_features(y: np.ndarray, x: np.ndarray) -> Optional[List[int]]:
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :return: Positions of the features with more than one value, or None when the
-        rows have one label or no feature varies.
+    :return: Positions of the features that vary by more than :data:`_CONSTANT_RTOL`
+        of their largest absolute value, or None when the rows have one label or no
+        feature varies.
     """
     n_mutated = int(round(y.sum()))
-    keep = [i for i in range(x.shape[1]) if len(y) and x[:, i].min() < x[:, i].max()]
+    if not len(y):
+        return None
+    low, high = x.min(axis=0), x.max(axis=0)
+    varies = high - low > _CONSTANT_RTOL * np.maximum(np.abs(low), np.abs(high))
+    keep = [i for i in range(x.shape[1]) if varies[i]]
 
     return keep if keep and 0 < n_mutated < len(y) else None
 
@@ -420,8 +447,9 @@ def _fit_logistic(
     Fit a logistic model of the labels on the standardized features, on the driver.
 
     Features with a single value carry no information and can't be standardized, so
-    they are left out; the others are standardized with their mean and standard
-    deviation (ddof=0). The fit is scikit-learn's Newton solver
+    they are left out, as are features whose values differ only by rounding
+    (:func:`_varying_features`); the others are standardized with their mean and
+    standard deviation (ddof=0). The fit is scikit-learn's Newton solver
     (:func:`_solve_logistic`).
 
     With ``check_separation``, whether the features separate the labels, even in
@@ -435,7 +463,8 @@ def _fit_logistic(
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
     :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to check for features that separate the
         labels. Default is True.
@@ -503,12 +532,13 @@ def _solve_logistic(
     The solver stops when the largest component of the gradient of the objective
     divided by the number of rows is at most ``tol``, and so is half the squared
     Newton decrement. When a Newton step fails, scikit-learn warns that it will
-    "resort to lbfgs" and finishes the fit with L-BFGS, with ``tol`` on the gradient:
-    on a singular or ill-conditioned Hessian (a ``LinAlgWarning``; collinear features
-    without a penalty), and on a failed line search or a Hessian with many negative
-    values (a ``ConvergenceWarning``). Those warnings only announce the fallback, so
-    the fit has converged unless scikit-learn also warns that it ran out of
-    iterations, or that L-BFGS failed. After a fallback on collinear features the
+    "resort to lbfgs" and finishes the fit with L-BFGS, with ``tol`` on the gradient
+    and the iterations ``max_iter`` has left: on a singular or ill-conditioned
+    Hessian (a ``LinAlgWarning``; collinear features without a penalty), and on a
+    failed line search or a Hessian with many negative values (a
+    ``ConvergenceWarning``). Those warnings only announce the fallback, so the fit
+    has converged unless scikit-learn also warns that it ran out of iterations, or
+    that L-BFGS failed. After a fallback on collinear features that converges, the
     predictions are right, but the collinear features' coefficients aren't
     identifiable. A fit whose features separate the labels can stop anywhere without
     a warning, which is why :func:`_fit_logistic` checks for separation.
@@ -516,7 +546,8 @@ def _solve_logistic(
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
     :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance.
     :return: The intercept, the coefficients, whether the fit converged, and why
         scikit-learn finished the fit with L-BFGS (None if it didn't).
@@ -582,11 +613,12 @@ def fit_regional_mutation_rate_models(
     Fit a logistic regional mutation rate model for each context.
 
     Rows missing the context, the label, or any of the features are dropped, and in
-    each context, features with a single value in the remaining rows are left out,
-    since they carry no information and can't be standardized. The features are
-    standardized with their mean and standard deviation (ddof=0), and the fit
-    minimizes the summed log loss of the context's rows + ``ridge_penalty`` / 2 *
-    sum(coef ** 2), with the intercept unpenalized. A site's linear predictor is
+    each context, features with a single value in the remaining rows, up to
+    floating-point rounding (:data:`_CONSTANT_RTOL`), are left out, since they carry
+    no information and can't be standardized. The features are standardized with
+    their mean and standard deviation (ddof=0), and the fit minimizes the summed log
+    loss of the context's rows + ``ridge_penalty`` / 2 * sum(coef ** 2), with the
+    intercept unpenalized. A site's linear predictor is
     ``intercept + sum(coefs * (x - mean) / sd)``.
 
     The penalty is a total for each context, not per row: it is the precision of a
@@ -615,8 +647,11 @@ def fit_regional_mutation_rate_models(
         :func:`prepare_regional_mutation_rate_training_ht`.
     :param ridge_penalty: Ridge penalty on the summed log loss of each context's rows,
         finite and at least 0. Default is 0.0, no penalty.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100,
-        scikit-learn's.
+    :param max_iter: Maximum number of iterations of each fit. Default is 100,
+        scikit-learn's. After a fallback to L-BFGS, scikit-learn gives L-BFGS the
+        iterations Newton's method left, and L-BFGS needs many more than Newton's
+        method, so a context that falls back, e.g. on collinear features, may need a
+        larger value to converge.
     :param tol: Convergence tolerance of each fit, on the largest component of the
         gradient of the objective divided by the number of rows (see
         :func:`_solve_logistic`). Default is 1e-8: scikit-learn's default of 1e-4 left
@@ -627,6 +662,9 @@ def fit_regional_mutation_rate_models(
         ``ave`` (the predicted probability with every feature at its mean),
         ``n_mutated`` and ``n_background`` (rows of each label), and ``converged``
         (see :data:`MODELS_HT_SCHEMA`), and a ``ridge_penalty`` global (float64).
+        ``converged`` is False when the solver ran out of iterations (``max_iter``),
+        when the L-BFGS fit it fell back to failed, or, without a penalty, when the
+        features separate the labels, even in part; each case is logged.
     """
     _check_penalties([ridge_penalty])
     ht, context_features = _complete_training_rows(ht, ["label", "context", "x"])
@@ -680,7 +718,7 @@ def _log_model_fits(
                 separating,
                 penalty,
             )
-        elif model["separated"]:
+        if model["separated"] and not penalty:
             logger.warning(
                 "The model fit for %s did not converge: its features separate the"
                 " labels, at least in part, so the loss has no minimum (the separating"
@@ -703,7 +741,7 @@ def _log_model_fits(
                 (
                     " Its predictions are right, but the collinear features'"
                     " coefficients aren't identifiable."
-                    if "collinear" in model["fallback"]
+                    if "collinear" in model["fallback"] and model["converged"]
                     else ""
                 ),
             )
@@ -777,25 +815,27 @@ def screen_regional_mutation_rate_features(
     By default, like Gnocchi's, the screen doesn't check for separation. A feature
     that separates the labels, even in part, then gets a fit that stops wherever the
     gradient falls below ``tol``, with no warning: at the default ``tol``, on
-    contexts of up to 40,000 rows, that gives a large standard error and a p-value
-    above 0.8, but with a looser ``tol`` or more rows the p-value can be small enough
-    to select the feature. With ``check_separation``, such a fit is marked not
-    converged instead (:func:`_separates`; for one feature, an exact check of whether
-    every mutated row is on one side of every background row). A fit that doesn't
-    converge has a missing ``coef``, ``se``, and ``p_value``, so a cutoff on the
-    p-value never selects it, and a fit whose
-    standard error can't be computed, or isn't finite, has a missing ``se`` and
-    ``p_value``. A feature with a single value in a context's rows, or none, and a
-    context with no rows or whose rows all have one label, have no row. All three
-    are counted in warnings (:func:`_log_screen_fits`). Feature values must be finite
-    and labels 0 or 1, and no feature may be listed twice for a context, since its
-    rows would be fit twice: anything else raises an error. The features screened are
-    recorded, so a selection from the screen can check it was made from the features
-    it expects.
+    contexts of up to 40,000 rows, that usually gives a large standard error and a
+    p-value close to 1, but it can be small enough to select the feature, more so
+    with a looser ``tol`` or more rows. With ``check_separation``, such a fit is
+    marked not converged instead (:func:`_separates`; for one feature, an exact
+    check of whether every mutated row is on one side of every background row). A
+    fit that doesn't converge has a missing ``coef``, ``se``, and ``p_value``, so a
+    cutoff on the p-value never selects it, and a fit whose standard error can't be
+    computed, or isn't finite, has a missing ``se`` and ``p_value``. A feature with a
+    single value in a context's rows (up to rounding, :data:`_CONSTANT_RTOL`), or
+    none, and a context with no rows or whose rows all have one label, have no row.
+    All three are counted in warnings (:func:`_log_screen_fits`). Feature values must
+    be finite and labels 0 or 1, and no feature may be listed twice for a context,
+    since its rows would be fit twice: anything else raises an error. The features
+    screened are recorded, so a selection from the screen can check it was made from
+    the features it expects.
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100.
+    :param max_iter: Maximum number of iterations of each fit, Newton's and any
+        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+        Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
     :param check_separation: Whether to mark a fit whose feature separates the
@@ -877,7 +917,8 @@ def _screen_feature(
 
     :param y: 0/1 labels.
     :param x: The feature's values, one per label, NaN where missing.
-    :param max_iter: Maximum number of Newton iterations.
+    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
+        fallback's together.
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to mark the fit not converged if the feature
         separates the labels.
@@ -1027,7 +1068,9 @@ def tune_regional_mutation_rate_penalty(
     :param penalties: Ridge penalties to try, on the summed log loss of each
         context's training rows, each finite and at least 0: a list, numpy array, or
         other iterable. Repeats are tried once.
-    :param max_iter: Maximum number of Newton iterations of each fit. Default is 100.
+    :param max_iter: Maximum number of iterations of each fit, Newton's and any
+        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+        Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
     :return: Table keyed by ``penalty`` (float64), ``context`` (str), and ``fold``

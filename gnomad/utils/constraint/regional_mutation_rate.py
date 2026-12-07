@@ -463,8 +463,7 @@ def _fit_logistic(
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
     :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations (see :func:`_solve_logistic`).
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to check for features that separate the
         labels. Default is True.
@@ -532,28 +531,32 @@ def _solve_logistic(
     The solver stops when the largest component of the gradient of the objective
     divided by the number of rows is at most ``tol``, and so is half the squared
     Newton decrement. When a Newton step fails, scikit-learn warns that it will
-    "resort to lbfgs" and finishes the fit with L-BFGS, with ``tol`` on the gradient
-    and the iterations ``max_iter`` has left: on a singular or ill-conditioned
-    Hessian (a ``LinAlgWarning``; collinear features without a penalty), and on a
-    failed line search or a Hessian with many negative values (a
-    ``ConvergenceWarning``). Those warnings only announce the fallback, so the fit
+    "resort to lbfgs" and finishes the fit with L-BFGS, with ``tol`` on the
+    gradient: on a singular or ill-conditioned Hessian (a ``LinAlgWarning``;
+    collinear features without a penalty), and on a failed line search or a Hessian
+    with many negative values (a ``ConvergenceWarning``). From scikit-learn 1.6,
+    L-BFGS gets the iterations of ``max_iter`` Newton's method left; before 1.6 it
+    gets a fresh ``max_iter``. Those warnings only announce the fallback, so the fit
     has converged unless scikit-learn also warns that it ran out of iterations, or
-    that L-BFGS failed. After a fallback on collinear features that converges, the
-    predictions are right, but the collinear features' coefficients aren't
-    identifiable. A fit whose features separate the labels can stop anywhere without
-    a warning, which is why :func:`_fit_logistic` checks for separation.
+    that L-BFGS failed. Other warnings are recorded and dropped, except
+    deprecations, which are raised again so a change to this call isn't hidden.
+    After a fallback on collinear features that converges, the predictions are
+    right, but the collinear features' coefficients aren't identifiable. A fit whose
+    features separate the labels can stop anywhere without a warning, which is why
+    :func:`_fit_logistic` checks for separation.
 
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
     :param penalty: Ridge penalty on the summed log loss of the rows, 0 for none.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations, and the L-BFGS fallback's budget
+        (see above).
     :param tol: Convergence tolerance.
     :return: The intercept, the coefficients, whether the fit converged, and why
         scikit-learn finished the fit with L-BFGS (None if it didn't).
     """
     with warnings.catch_warnings(record=True) as caught:
-        # Record every warning, so none is printed; the callers report them.
+        # Record every warning, so none is printed; the callers report the
+        # convergence ones.
         warnings.simplefilter("always")
         fit = LogisticRegression(
             C=1.0 / penalty if penalty > 0 else np.inf,
@@ -561,6 +564,9 @@ def _solve_logistic(
             max_iter=max_iter,
             tol=tol,
         ).fit(z, y)
+    for w in caught:
+        if issubclass(w.category, (DeprecationWarning, FutureWarning)):
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
     notices = [w for w in caught if _FALLBACK_NOTICE in str(w.message)]
     converged = not any(
         issubclass(w.category, ConvergenceWarning) and w not in notices for w in caught
@@ -648,10 +654,11 @@ def fit_regional_mutation_rate_models(
     :param ridge_penalty: Ridge penalty on the summed log loss of each context's rows,
         finite and at least 0. Default is 0.0, no penalty.
     :param max_iter: Maximum number of iterations of each fit. Default is 100,
-        scikit-learn's. After a fallback to L-BFGS, scikit-learn gives L-BFGS the
-        iterations Newton's method left, and L-BFGS needs many more than Newton's
-        method, so a context that falls back, e.g. on collinear features, may need a
-        larger value to converge.
+        scikit-learn's. After a fallback to L-BFGS, scikit-learn 1.6 and later give
+        L-BFGS the iterations Newton's method left (1.2 to 1.5 give it a fresh
+        ``max_iter``). L-BFGS needs many more iterations than Newton's method, so a
+        context that falls back, e.g. on collinear features, may need a larger value
+        to converge.
     :param tol: Convergence tolerance of each fit, on the largest component of the
         gradient of the objective divided by the number of rows (see
         :func:`_solve_logistic`). Default is 1e-8: scikit-learn's default of 1e-4 left
@@ -833,8 +840,8 @@ def screen_regional_mutation_rate_features(
 
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
-    :param max_iter: Maximum number of iterations of each fit, Newton's and any
-        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+    :param max_iter: Maximum number of iterations of each fit (see
+        :func:`fit_regional_mutation_rate_models` for an L-BFGS fallback's budget).
         Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.
@@ -917,8 +924,7 @@ def _screen_feature(
 
     :param y: 0/1 labels.
     :param x: The feature's values, one per label, NaN where missing.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations (see :func:`_solve_logistic`).
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :param check_separation: Whether to mark the fit not converged if the feature
         separates the labels.
@@ -1068,8 +1074,8 @@ def tune_regional_mutation_rate_penalty(
     :param penalties: Ridge penalties to try, on the summed log loss of each
         context's training rows, each finite and at least 0: a list, numpy array, or
         other iterable. Repeats are tried once.
-    :param max_iter: Maximum number of iterations of each fit, Newton's and any
-        L-BFGS fallback's together (see :func:`fit_regional_mutation_rate_models`).
+    :param max_iter: Maximum number of iterations of each fit (see
+        :func:`fit_regional_mutation_rate_models` for an L-BFGS fallback's budget).
         Default is 100.
     :param tol: Convergence tolerance of each fit (see
         :func:`fit_regional_mutation_rate_models`). Default is 1e-8.

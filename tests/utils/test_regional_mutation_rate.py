@@ -778,6 +778,31 @@ class TestFitRegionalMutationRateModels:
             for m in _warnings(caplog)
         ) == (LINE_SEARCH_FALLBACK in messages)
 
+    @pytest.mark.parametrize("category", [DeprecationWarning, FutureWarning])
+    def test_deprecations_are_raised_again(
+        self, monkeypatch: pytest.MonkeyPatch, category: type
+    ) -> None:
+        """
+        Test that a deprecation from the fit is raised again, not hidden.
+
+        The fit's warnings are recorded so only the convergence ones are reported;
+        a deprecation of this call must still reach the caller.
+        """
+        original = LogisticRegression.fit
+
+        def fit(self, *args, **kwargs):
+            warnings.warn("this call will change", category)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(LogisticRegression, "fit", fit)
+        with pytest.warns(category, match="this call will change"):
+            model = _models(
+                fit_regional_mutation_rate_models(
+                    _prepared(_training_rows(), {"AAA": ["a", "b"]})
+                )
+            )["AAA"]
+        assert model.converged
+
     def test_tol(self) -> None:
         """
         Test that ``tol`` sets when each fit stops.

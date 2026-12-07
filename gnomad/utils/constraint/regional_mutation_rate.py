@@ -374,8 +374,7 @@ def _fit_logistic(
 
     :param y: 0/1 labels.
     :param x: Feature matrix, one row per label.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations (see :func:`_solve_logistic`).
     :param tol: Convergence tolerance (see :func:`_solve_logistic`).
     :return: The model, with the positions of the features kept (``keep``), their
         ``mean`` and ``sd``, ``intercept``, ``coefs``, ``n``, ``n_mutated``,
@@ -433,30 +432,37 @@ def _solve_logistic(
     The solver stops when the largest component of the gradient of the mean log loss
     is at most ``tol``, and so is half the squared Newton decrement. When a Newton
     step fails, scikit-learn warns that it will "resort to lbfgs" and finishes the
-    fit with L-BFGS, with ``tol`` on the gradient and the iterations ``max_iter`` has
-    left: on a singular or ill-conditioned Hessian (a ``LinAlgWarning``; collinear
-    features), and on a failed line search or a Hessian with many negative values (a
-    ``ConvergenceWarning``). Those warnings only announce the fallback, so the fit
-    has converged unless scikit-learn also warns that it ran out of iterations, or
-    that L-BFGS failed. After a fallback on collinear features that converges, the
+    fit with L-BFGS, with ``tol`` on the gradient: on a singular or ill-conditioned
+    Hessian (a ``LinAlgWarning``; collinear features), and on a failed line search
+    or a Hessian with many negative values (a ``ConvergenceWarning``). From
+    scikit-learn 1.6, L-BFGS gets the iterations of ``max_iter`` Newton's method
+    left; before 1.6 it gets a fresh ``max_iter``. Those warnings only announce the
+    fallback, so the fit has converged unless scikit-learn also warns that it ran
+    out of iterations, or that L-BFGS failed. Other warnings are recorded and
+    dropped, except deprecations, which are raised again so a change to this call
+    isn't hidden. After a fallback on collinear features that converges, the
     predictions are right, but the collinear features' coefficients aren't
     identifiable. A fit whose features separate the labels can stop anywhere without
     a warning, which is why :func:`_fit_logistic` checks for separation.
 
     :param y: 0/1 labels.
     :param z: Standardized feature matrix.
-    :param max_iter: Maximum number of iterations, Newton's and any L-BFGS
-        fallback's together.
+    :param max_iter: Maximum number of iterations, and the L-BFGS fallback's budget
+        (see above).
     :param tol: Convergence tolerance.
     :return: The intercept, the coefficients, whether the fit converged, and why
         scikit-learn finished the fit with L-BFGS (None if it didn't).
     """
     with warnings.catch_warnings(record=True) as caught:
-        # Record every warning, so none is printed; the caller reports them.
+        # Record every warning, so none is printed; the caller reports the
+        # convergence ones.
         warnings.simplefilter("always")
         fit = LogisticRegression(
             C=np.inf, solver="newton-cholesky", max_iter=max_iter, tol=tol
         ).fit(z, y)
+    for w in caught:
+        if issubclass(w.category, (DeprecationWarning, FutureWarning)):
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
     notices = [w for w in caught if _FALLBACK_NOTICE in str(w.message)]
     converged = not any(
         issubclass(w.category, ConvergenceWarning) and w not in notices for w in caught
@@ -503,10 +509,11 @@ def fit_regional_mutation_rate_models(
     :param ht: Training Table from
         :func:`prepare_regional_mutation_rate_training_ht`.
     :param max_iter: Maximum number of iterations of each fit. Default is 100,
-        scikit-learn's. After a fallback to L-BFGS, scikit-learn gives L-BFGS the
-        iterations Newton's method left, and L-BFGS needs many more than Newton's
-        method, so a context that falls back, e.g. on collinear features, may need a
-        larger value to converge.
+        scikit-learn's. After a fallback to L-BFGS, scikit-learn 1.6 and later give
+        L-BFGS the iterations Newton's method left (1.2 to 1.5 give it a fresh
+        ``max_iter``). L-BFGS needs many more iterations than Newton's method, so a
+        context that falls back, e.g. on collinear features, may need a larger value
+        to converge.
     :param tol: Convergence tolerance of each fit, on the largest component of the
         gradient of the mean log loss (see :func:`_solve_logistic`). Default is 1e-8:
         scikit-learn's default of 1e-4 left linear predictors 0.005 to 0.03 from the

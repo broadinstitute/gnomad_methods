@@ -1,6 +1,7 @@
 """Tests for the constraint utility module."""
 
-from typing import List
+import math
+from typing import List, Optional
 
 import hail as hl
 import pytest
@@ -176,6 +177,58 @@ class TestOeConfidenceInterval:
         result = ht.collect()[0]
 
         assert result.ci.lower == 0
+
+    @requires_qgamma
+    def test_gamma_obs_zero_lower_is_zero(self) -> None:
+        """
+        Test that the gamma method returns lower=0 when obs=0, as poisson does.
+
+        Without this, 0 observed of 10 expected gave a lower bound of 0.005, so an
+        oe of 0 fell below its own confidence interval. The upper bound is the 95th
+        percentile of an exponential distribution with rate 10.
+        """
+        ht = hl.Table.parallelize(
+            [{"obs": 0, "exp": 10.0}],
+            hl.tstruct(obs=hl.tint64, exp=hl.tfloat64),
+        )
+        ht = ht.annotate(ci=oe_confidence_interval(ht.obs, ht.exp, method="gamma"))
+        result = ht.collect()[0]
+
+        assert result.ci.lower == 0
+        assert result.ci.upper == pytest.approx(-math.log(0.05) / 10)
+
+    @requires_qgamma
+    def test_gamma_obs_one_lower_is_quantile(self) -> None:
+        """
+        Test that obs=1 still gets the gamma quantile as its lower bound.
+
+        obs=1 is the smallest count the lower=0 rule must not apply to, so this
+        pins where the rule stops. Gamma(2, rate=exp) has the closed-form CDF
+        1 - e^(-exp * x) * (1 + exp * x), which is 0.05 at the lower bound.
+        """
+        ht = hl.Table.parallelize(
+            [{"obs": 1, "exp": 10.0}],
+            hl.tstruct(obs=hl.tint64, exp=hl.tfloat64),
+        )
+        ht = ht.annotate(ci=oe_confidence_interval(ht.obs, ht.exp, method="gamma"))
+        result = ht.collect()[0]
+
+        rate_x = 10.0 * result.ci.lower
+        assert 1 - math.exp(-rate_x) * (1 + rate_x) == pytest.approx(0.05)
+
+    @requires_qgamma
+    @pytest.mark.parametrize("exp", [0.0, None])
+    def test_gamma_obs_zero_no_expected_is_missing(self, exp: Optional[float]) -> None:
+        """Test that gamma bounds stay missing at obs=0 when exp is 0 or missing."""
+        ht = hl.Table.parallelize(
+            [{"obs": 0, "exp": exp}],
+            hl.tstruct(obs=hl.tint64, exp=hl.tfloat64),
+        )
+        ht = ht.annotate(ci=oe_confidence_interval(ht.obs, ht.exp, method="gamma"))
+        result = ht.collect()[0]
+
+        assert result.ci.lower is None
+        assert result.ci.upper is None
 
     def test_invalid_method_raises(self):
         """Test that an invalid method raises ValueError."""
@@ -1676,6 +1729,56 @@ class TestCoverageCorrectionExpr:
 
         assert result == pytest.approx(0.6)
 
+    @pytest.mark.parametrize(
+        "cov, is_low, max_correction, expected",
+        [
+            (80, True, None, 1.3),
+            (80, True, 1.0, 1.0),
+            (80, True, 1.2, 1.2),
+            (80, True, 2.0, 1.3),
+            (10, True, 1.0, 0.6),
+            (0, True, 1.0, 0.0),
+            # A cap below 1 must not reach high coverage sites, which get 1.
+            (95, False, 0.8, 1.0),
+        ],
+    )
+    def test_max_coverage_correction(
+        self,
+        cov: int,
+        is_low: bool,
+        max_correction: Optional[float],
+        expected: float,
+    ) -> None:
+        """Test that ``max_coverage_correction`` caps only the low coverage model."""
+        result = hl.eval(
+            coverage_correction_expr(
+                hl.float64(cov),
+                (0.5, 0.01),
+                low_coverage_expr=hl.bool(is_low),
+                max_coverage_correction=max_correction,
+            )
+        )
+
+        assert result == pytest.approx(expected)
+
+    def test_max_coverage_correction_keeps_missing_model_missing(self) -> None:
+        """
+        Test that a cap leaves a missing model correction missing.
+
+        ``hl.min`` drops missing values by default, so without
+        ``filter_missing=False`` a missing coverage model gave the cap instead.
+        """
+        result = hl.eval(
+            coverage_correction_expr(
+                hl.float64(80),
+                hl.missing(hl.tarray(hl.tfloat64)),
+                low_coverage_expr=hl.bool(True),
+                max_coverage_correction=1.0,
+            )
+        )
+
+        assert result is None
+
     @pytest.mark.parametrize("both", [True, False])
     def test_requires_exactly_one_low_coverage_definition(self, both: bool) -> None:
         """Test that exactly one of ``low_coverage_expr`` and ``coverage_cutoff`` is required."""
@@ -1723,6 +1826,26 @@ class TestApplyModels:
         assert result.coverage_correction == pytest.approx(0.6)
         assert result.expected_variants == pytest.approx(3.3 * 0.6)
         assert result.mu == pytest.approx(1.5 * 0.6)
+
+    def test_max_coverage_correction(self) -> None:
+        """Test that ``max_coverage_correction`` reaches the coverage correction."""
+        result = hl.eval(
+            apply_models(
+                hl.float64(0.5),
+                hl.literal([0.1, 2.0]),
+                hl.int64(3),
+                coverage_model=(0.5, 0.01),
+                coverage_expr=hl.int32(80),
+                cpg_expr=hl.bool(False),
+                high_cov_definition=90,
+                log10_coverage=False,
+                max_coverage_correction=1.0,
+            )
+        )
+
+        # The model gives 1.3 at coverage 80, capped at 1.
+        assert result.coverage_correction == pytest.approx(1.0)
+        assert result.expected_variants == pytest.approx(3.3)
 
     def test_missing_model_group_with_coverage_model(self) -> None:
         """Test that a site in neither model gets missing expected variants."""

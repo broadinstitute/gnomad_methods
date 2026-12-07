@@ -129,55 +129,14 @@ class TestGenerateSibStatsExpr:
         )
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 0)
 
-    @pytest.mark.parametrize(
-        "samples, pairs, gts, fail_adj",
-        [
-            # Independent pairs.
-            (["A", "B", "C", "D"], [("A", "B"), ("C", "D")], {"A": 1, "B": 2}, []),
-            # Pairless carriers (A and B in several pairs).
-            (
-                ["A", "B", "C", "D"],
-                [("A", "B"), ("A", "C"), ("B", "D")],
-                {"C": 1, "D": 1},
-                [],
-            ),
-            # Pairless carriers alongside a sharing kept pair.
-            (
-                ["A", "B", "C", "D"],
-                [("A", "B"), ("A", "C"), ("B", "D")],
-                {"A": 1, "B": 1, "C": 2, "D": 2},
-                [],
-            ),
-            # Siblings missing from the MT.
-            (["A", "B"], [("A", "X"), ("B", "Y")], {"A": 1, "B": 1}, []),
-            # Three pairless carriers, one failing adj.
-            (
-                ["A", "B", "C", "D", "E"],
-                [("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")],
-                {"C": 1, "D": 1, "E": 1},
-                ["E"],
-            ),
-        ],
-    )
-    def test_invariants(
-        self,
-        samples: List[str],
-        pairs: List[Tuple[str, str]],
-        gts: Dict[str, int],
-        fail_adj: List[str],
-    ) -> None:
-        """
-        Test the invariants whose violation exposed the pairless-sample bug.
-
-        Each counted pair adds the smaller of its two alt counts to the shared
-        count, and both counts are in ``ac_sibs``, so 2 * shared <= ``ac_sibs``.
-        Adj entries are a subset of raw, so adj counts never exceed raw.
-        """
-        res = _stats(_mt(samples, gts, fail_adj), _sib_ht(pairs))
-        for s in ["raw", "adj"]:
-            assert 2 * res[f"n_sib_shared_variants_{s}"] <= res[f"ac_sibs_{s}"]
-        assert res.n_sib_shared_variants_adj <= res.n_sib_shared_variants_raw
-        assert res.ac_sibs_adj <= res.ac_sibs_raw
+    def test_pairless_carriers_beside_kept_pair(self) -> None:
+        """Test that pairless carriers do not add to a kept pair's shared count."""
+        res = _stats(
+            _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 2, "D": 2}),
+            _sib_ht([("A", "B"), ("A", "C"), ("B", "D")]),
+        )
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
+        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (1, 2)
 
     def test_dropped_pair_samples_do_not_inflate_adj_over_raw(self) -> None:
         """

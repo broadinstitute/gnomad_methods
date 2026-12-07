@@ -1215,12 +1215,14 @@ def generate_sib_stats_expr(
     """
     Generate a row-wise expression containing the number of alternate alleles in common between sibling pairs.
 
-    The sibling sharing counts can be stratified using additional filters using `stata`.
+    The sibling sharing counts can be stratified using additional filters using `strata`.
 
     .. note::
 
-        This function expects that the `mt` has either been split or filtered to only bi-allelics
-        If a sample has multiple sibling pairs, only one pair will be counted
+        This function expects that the `mt` has either been split or filtered to only bi-allelics.
+        Each sample is assigned to at most one sibling pair. Samples left without a
+        pair, including those whose sibling is not in `mt`, are excluded from all
+        counts.
 
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)
@@ -1228,7 +1230,8 @@ def generate_sib_stats_expr(
     :param j_col: Column containing the 2nd sample of the pair in the relationship table
     :param strata: Dict with additional strata to use when computing shared sibling variant counts
     :param is_female: An optional column in mt giving the sample sex. If not given, counts are only computed for autosomes.
-    :return: A Table with the sibling shared variant counts
+    :return: Struct expression with ``n_sib_shared_variants_{stratum}`` and
+        ``ac_sibs_{stratum}`` for each key in `strata`.
     """
 
     def _get_alt_count(locus, gt, is_female):

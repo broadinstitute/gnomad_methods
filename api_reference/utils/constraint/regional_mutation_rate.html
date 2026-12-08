@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+  <meta charset="utf-8" /><meta name="generator" content="Docutils 0.18.1: http://docutils.sourceforge.net/" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gnomad.utils.constraint.regional_mutation_rate &mdash; gnomad master documentation</title>
+      <link rel="stylesheet" href="../../../_static/pygments.css" type="text/css" />
+      <link rel="stylesheet" href="../../../_static/css/theme.css" type="text/css" />
+      <link rel="stylesheet" href="../../../_static/theme_overrides.css" type="text/css" />
+  <!--[if lt IE 9]>
+    <script src="../../../_static/js/html5shiv.min.js"></script>
+  <![endif]-->
+  
+        <script src="../../../_static/jquery.js"></script>
+        <script src="../../../_static/_sphinx_javascript_frameworks_compat.js"></script>
+        <script data-url_root="../../../" id="documentation_options" src="../../../_static/documentation_options.js"></script>
+        <script src="../../../_static/doctools.js"></script>
+        <script src="../../../_static/sphinx_highlight.js"></script>
+    <script src="../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" />
+    <link rel="next" title="gnomad.utils.file_utils" href="../file_utils.html" />
+    <link rel="prev" title="gnomad.utils.constraint.ranking" href="ranking.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../index.html" class="icon icon-home">
+            gnomad
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../../getting_started.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../examples/index.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="../../index.html">API Reference</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="../../resources/index.html">resources</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../assessment/index.html">assessment</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../sample_qc/index.html">sample_qc</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="../index.html">utils</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="../annotations.html">annotations</a></li>
+<li class="toctree-l3 current"><a class="reference internal" href="index.html">constraint</a><ul class="current">
+<li class="toctree-l4"><a class="reference internal" href="constants.html">constants</a></li>
+<li class="toctree-l4"><a class="reference internal" href="context.html">context</a></li>
+<li class="toctree-l4"><a class="reference internal" href="counts.html">counts</a></li>
+<li class="toctree-l4"><a class="reference internal" href="grouping.html">grouping</a></li>
+<li class="toctree-l4"><a class="reference internal" href="metrics.html">metrics</a></li>
+<li class="toctree-l4"><a class="reference internal" href="models.html">models</a></li>
+<li class="toctree-l4"><a class="reference internal" href="ranking.html">ranking</a></li>
+<li class="toctree-l4 current"><a class="current reference internal" href="#">regional_mutation_rate</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../file_utils.html">file_utils</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../filtering.html">filtering</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../gen_stats.html">gen_stats</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../intervals.html">intervals</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../liftover.html">liftover</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../parse.html">parse</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../plotting.html">plotting</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../reference_genome.html">reference_genome</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../release.html">release</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../slack.html">slack</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../sparse_mt.html">sparse_mt</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../transcript_annotation.html">transcript_annotation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../vcf.html">vcf</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../vep.html">vep</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="../../variant_qc/index.html">variant_qc</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../../../resource_sources.html">Resource Sources</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/broadinstitute/gnomad_methods/releases">Change Log</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../index.html">gnomad</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../index.html">gnomad</a></li>
+          <li class="breadcrumb-item"><a href="../index.html">gnomad.utils</a></li>
+          <li class="breadcrumb-item"><a href="index.html">gnomad.utils.constraint</a></li>
+      <li class="breadcrumb-item active">gnomad.utils.constraint.regional_mutation_rate</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../../_sources/api_reference/utils/constraint/regional_mutation_rate.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="gnomad-utils-constraint-regional-mutation-rate">
+<h1>gnomad.utils.constraint.regional_mutation_rate<a class="headerlink" href="#gnomad-utils-constraint-regional-mutation-rate" title="Permalink to this heading"></a></h1>
+<p>Functions to model a regional mutation rate from de novo mutations.</p>
+<p>A regional mutation rate scales a site’s expected variant count by how much more or
+less often sites like it mutate in its region than on average. As in Gnocchi
+(<a class="reference external" href="https://doi.org/10.1038/s41586-023-06045-0">Chen et al., Nature 2024</a>; code at
+<a class="reference external" href="https://github.com/atgu/gnomad_nc_constraint">https://github.com/atgu/gnomad_nc_constraint</a>), one logistic model per trinucleotide
+context separates sites with a de novo mutation (DNM) from a sample of non-mutated
+sites, using regional genomic features of the window around each site. A window’s
+rate is the model’s prediction for the window divided by its prediction for the
+average window, and it is then normalized so that its expected-weighted mean over a
+set of sites is 1 in each context.</p>
+<p>The training rows are collected to the driver in one pass, and each context’s model
+is fit there by scikit-learn’s Newton solver. The objective is the log loss summed
+over the context’s rows, plus an optional ridge penalty on the coefficients, a total
+for the context (see <code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code>). The penalty can be
+chosen by the held-out log loss of models fit on all but one fold of the training
+rows
+(<code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code> and
+<code class="xref py py-func docutils literal notranslate"><span class="pre">choose_regional_mutation_rate_penalty()</span></code>). Alternatively, as in Gnocchi, each
+context’s features can first be screened one at a time
+(<code class="xref py py-func docutils literal notranslate"><span class="pre">screen_regional_mutation_rate_features()</span></code>), and only those associated with the
+label kept.</p>
+<p>The functions are used in this order:</p>
+<ol class="arabic simple">
+<li><p><code class="xref py py-func docutils literal notranslate"><span class="pre">prepare_regional_mutation_rate_training_ht()</span></code> builds the training Table.</p></li>
+<li><p>Optionally, <code class="xref py py-func docutils literal notranslate"><span class="pre">screen_regional_mutation_rate_features()</span></code> screens each context’s
+features one at a time, and the training Table is prepared again with only the
+features kept.</p></li>
+<li><p>Optionally, <code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code> and
+<code class="xref py py-func docutils literal notranslate"><span class="pre">choose_regional_mutation_rate_penalty()</span></code> choose the ridge penalty.</p></li>
+<li><p><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code> fits a model for each context.</p></li>
+<li><p><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_expr()</span></code> gets each window’s rate in each context.</p></li>
+<li><p><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_normalization_factors_agg_expr()</span></code> aggregates each
+context’s normalization factor over a set of sites.</p></li>
+<li><p><code class="xref py py-func docutils literal notranslate"><span class="pre">normalize_regional_mutation_rate_expr()</span></code> divides the rates by the factors.</p></li>
+</ol>
+<table class="autosummary longtable docutils align-default">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht</span></code></a>(ht, ...)</p></td>
+<td><p>Prepare a training Table for fitting and tuning regional mutation rate models.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models</span></code></a>(ht)</p></td>
+<td><p>Fit a logistic regional mutation rate model for each context.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features" title="gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features</span></code></a>(ht)</p></td>
+<td><p>Test each feature of each context on its own for an association with the label.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty</span></code></a>(ht, ...)</p></td>
+<td><p>Get the held-out log loss of regional mutation rate models for each ridge penalty.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty</span></code></a>(ht, ...)</p></td>
+<td><p>Choose the ridge penalty with the lowest held-out log loss.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr</span></code></a>(...)</p></td>
+<td><p>Get a window's regional mutation rate in each context.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr</span></code></a>(...)</p></td>
+<td><p>Get an aggregation of the weighted mean regional mutation rate per context.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr</span></code></a>(...)</p></td>
+<td><p>Divide each context's regional mutation rate by its normalization factor.</p></td>
+</tr>
+</tbody>
+</table>
+<span class="target" id="module-gnomad.utils.constraint.regional_mutation_rate"></span><p>Functions to model a regional mutation rate from de novo mutations.</p>
+<p>A regional mutation rate scales a site’s expected variant count by how much more or
+less often sites like it mutate in its region than on average. As in Gnocchi
+(<a class="reference external" href="https://doi.org/10.1038/s41586-023-06045-0">Chen et al., Nature 2024</a>; code at
+<a class="reference external" href="https://github.com/atgu/gnomad_nc_constraint">https://github.com/atgu/gnomad_nc_constraint</a>), one logistic model per trinucleotide
+context separates sites with a de novo mutation (DNM) from a sample of non-mutated
+sites, using regional genomic features of the window around each site. A window’s
+rate is the model’s prediction for the window divided by its prediction for the
+average window, and it is then normalized so that its expected-weighted mean over a
+set of sites is 1 in each context.</p>
+<p>The training rows are collected to the driver in one pass, and each context’s model
+is fit there by scikit-learn’s Newton solver. The objective is the log loss summed
+over the context’s rows, plus an optional ridge penalty on the coefficients, a total
+for the context (see <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>). The penalty can be
+chosen by the held-out log loss of models fit on all but one fold of the training
+rows
+(<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a> and
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">choose_regional_mutation_rate_penalty()</span></code></a>). Alternatively, as in Gnocchi, each
+context’s features can first be screened one at a time
+(<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features" title="gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features"><code class="xref py py-func docutils literal notranslate"><span class="pre">screen_regional_mutation_rate_features()</span></code></a>), and only those associated with the
+label kept.</p>
+<p>The functions are used in this order:</p>
+<ol class="arabic simple">
+<li><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht"><code class="xref py py-func docutils literal notranslate"><span class="pre">prepare_regional_mutation_rate_training_ht()</span></code></a> builds the training Table.</p></li>
+<li><p>Optionally, <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features" title="gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features"><code class="xref py py-func docutils literal notranslate"><span class="pre">screen_regional_mutation_rate_features()</span></code></a> screens each context’s
+features one at a time, and the training Table is prepared again with only the
+features kept.</p></li>
+<li><p>Optionally, <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a> and
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">choose_regional_mutation_rate_penalty()</span></code></a> choose the ridge penalty.</p></li>
+<li><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> fits a model for each context.</p></li>
+<li><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_expr()</span></code></a> gets each window’s rate in each context.</p></li>
+<li><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_normalization_factors_agg_expr()</span></code></a> aggregates each
+context’s normalization factor over a set of sites.</p></li>
+<li><p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">normalize_regional_mutation_rate_expr()</span></code></a> divides the rates by the factors.</p></li>
+</ol>
+<dl class="py data">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.MODELS_HT_SCHEMA">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">MODELS_HT_SCHEMA</span></span><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">dtype('struct{context:</span> <span class="pre">str,</span> <span class="pre">features:</span> <span class="pre">array&lt;str&gt;,</span> <span class="pre">mean:</span> <span class="pre">array&lt;float64&gt;,</span> <span class="pre">sd:</span> <span class="pre">array&lt;float64&gt;,</span> <span class="pre">coefs:</span> <span class="pre">array&lt;float64&gt;,</span> <span class="pre">intercept:</span> <span class="pre">float64,</span> <span class="pre">ave:</span> <span class="pre">float64,</span> <span class="pre">n_mutated:</span> <span class="pre">int32,</span> <span class="pre">n_background:</span> <span class="pre">int32,</span> <span class="pre">converged:</span> <span class="pre">bool}')</span></em><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.MODELS_HT_SCHEMA" title="Permalink to this definition"></a></dt>
+<dd><p>Row type of a regional mutation rate models Table.</p>
+<p><a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> returns a Table of this type, and
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_expr()</span></code></a> applies one.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">prepare_regional_mutation_rate_training_ht</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">features</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label_expr</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">context_expr</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">fold_expr</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#prepare_regional_mutation_rate_training_ht"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="Permalink to this definition"></a></dt>
+<dd><p>Prepare a training Table for fitting and tuning regional mutation rate models.</p>
+<p>Each row gets its 0/1 label, its context, its fold if <code class="docutils literal notranslate"><span class="pre">fold_expr</span></code> is given, and
+the values of its features in order: the same <code class="docutils literal notranslate"><span class="pre">features</span></code> for every context, or
+its context’s features when <code class="docutils literal notranslate"><span class="pre">features</span></code> is a dict. <code class="docutils literal notranslate"><span class="pre">features</span></code> is recorded in
+the globals, so the fit and the tuning use the same ones. Rows with a missing
+value are kept; <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> and
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a> leave them out.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Training Table with the feature fields.</p></li>
+<li><p><strong>features</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Union</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">List</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">str</span></code>], <code class="xref py py-class docutils literal notranslate"><span class="pre">Dict</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">str</span></code>, <code class="xref py py-class docutils literal notranslate"><span class="pre">List</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">str</span></code>]]]) – Feature fields to model, which must be numeric or boolean and
+are converted to float64: one list for every context, or a dict of context to
+its own list.</p></li>
+<li><p><strong>label_expr</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Optional</span></code>[<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.NumericExpression.html#hail.expr.NumericExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">NumericExpression</span></code></a>]) – 0/1 label of each row (1 for a site with a DNM), a number or a
+boolean. Default is <code class="docutils literal notranslate"><span class="pre">ht.y</span></code>.</p></li>
+<li><p><strong>context_expr</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Optional</span></code>[<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.StringExpression.html#hail.expr.StringExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">StringExpression</span></code></a>]) – Context of each row. Default is <code class="docutils literal notranslate"><span class="pre">ht.context</span></code>.</p></li>
+<li><p><strong>fold_expr</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Optional</span></code>[<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.StringExpression.html#hail.expr.StringExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">StringExpression</span></code></a>]) – Fold of each row, a string such as <code class="docutils literal notranslate"><span class="pre">&quot;odd&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;even&quot;</span></code>
+for the chromosome number, needed for
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a>. Rows with a missing fold are
+only used for fitting. Default is None.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Table keyed as <code class="docutils literal notranslate"><span class="pre">ht</span></code> with only <code class="docutils literal notranslate"><span class="pre">label</span></code> (float64), <code class="docutils literal notranslate"><span class="pre">context</span></code>,
+<code class="docutils literal notranslate"><span class="pre">fold</span></code> (if <code class="docutils literal notranslate"><span class="pre">fold_expr</span></code> is given), and <code class="docutils literal notranslate"><span class="pre">x</span></code>, the float64 values of the
+row’s features in order (missing, with a dict, for a context not in it). Its
+only global is <code class="docutils literal notranslate"><span class="pre">features</span></code>.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">fit_regional_mutation_rate_models</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ridge_penalty</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_iter</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tol</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-08</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#fit_regional_mutation_rate_models"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="Permalink to this definition"></a></dt>
+<dd><p>Fit a logistic regional mutation rate model for each context.</p>
+<p>Rows missing the context, the label, or any of the features are dropped, and in
+each context, features with a single value in the remaining rows, up to
+floating-point rounding (<code class="xref py py-data docutils literal notranslate"><span class="pre">_CONSTANT_RTOL</span></code>), are left out, since they carry
+no information and can’t be standardized. The features are standardized with
+their mean and standard deviation (ddof=0), and the fit minimizes the summed log
+loss of the context’s rows + <code class="docutils literal notranslate"><span class="pre">ridge_penalty</span></code> / 2 * sum(coef ** 2), with the
+intercept unpenalized. A site’s linear predictor is
+<code class="docutils literal notranslate"><span class="pre">intercept</span> <span class="pre">+</span> <span class="pre">sum(coefs</span> <span class="pre">*</span> <span class="pre">(x</span> <span class="pre">-</span> <span class="pre">mean)</span> <span class="pre">/</span> <span class="pre">sd)</span></code>.</p>
+<p>The penalty is a total for each context, not per row: it is the precision of a
+Gaussian prior on the coefficients of the standardized features. Every context
+gets the same prior, so a context with fewer rows is shrunk more, and a penalty
+chosen by <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a> from fits on part of the
+rows applies as is to a fit on all of them. A per-row penalty chosen on two-fold
+tuning fits would instead be about twice the best per-row penalty for the fit on
+all the rows.</p>
+<p><code class="docutils literal notranslate"><span class="pre">ht</span></code> is read twice, once to check its rows and once to collect them to the
+driver, so checkpoint it first if it is expensive to compute. Each context is fit
+on the driver by scikit-learn’s Newton solver (<code class="xref py py-func docutils literal notranslate"><span class="pre">_fit_logistic()</span></code>). Each fit
+is checked for features that separate the labels, even in part, by linear
+programming, as in R’s detectseparation package. Without a penalty they leave the
+loss without a minimum, so the fit is marked not converged. A penalty gives the
+loss a minimum, so the fit converges, but only a penalty large enough keeps the
+separating features’ coefficients, and so the rates of the windows they single
+out, from being extreme: such a fit is logged with a warning. Contexts with no
+model, features left out because they are constant, fits that don’t converge,
+and fitted probabilities numerically 0 or 1 (as R’s glm.fit warns) are logged
+too (<code class="xref py py-func docutils literal notranslate"><span class="pre">_log_model_fits()</span></code>). Feature values must be finite and labels 0 or 1:
+anything else raises an error.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Training Table from
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht"><code class="xref py py-func docutils literal notranslate"><span class="pre">prepare_regional_mutation_rate_training_ht()</span></code></a>.</p></li>
+<li><p><strong>ridge_penalty</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>) – Ridge penalty on the summed log loss of each context’s rows,
+finite and at least 0. Default is 0.0, no penalty.</p></li>
+<li><p><strong>max_iter</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">int</span></code>) – Maximum number of iterations of each fit. Default is 100,
+scikit-learn’s. After a fallback to L-BFGS, scikit-learn 1.6 and later give
+L-BFGS the iterations Newton’s method left (1.2 to 1.5 give it a fresh
+<code class="docutils literal notranslate"><span class="pre">max_iter</span></code>). L-BFGS needs many more iterations than Newton’s method, so a
+context that falls back, e.g. on collinear features, may need a larger value
+to converge.</p></li>
+<li><p><strong>tol</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>) – Convergence tolerance of each fit, on the largest component of the
+gradient of the objective divided by the number of rows (see
+<code class="xref py py-func docutils literal notranslate"><span class="pre">_solve_logistic()</span></code>). Default is 1e-8: scikit-learn’s default of 1e-4 left
+linear predictors 0.005 to 0.03 from the optimum on synthetic contexts shaped
+like gnomad-constraint’s training rows, for one or two more iterations.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Table keyed by <code class="docutils literal notranslate"><span class="pre">context</span></code> with one row per modeled context: the kept
+<code class="docutils literal notranslate"><span class="pre">features</span></code>, their training <code class="docutils literal notranslate"><span class="pre">mean</span></code> and <code class="docutils literal notranslate"><span class="pre">sd</span></code>, <code class="docutils literal notranslate"><span class="pre">coefs</span></code>, <code class="docutils literal notranslate"><span class="pre">intercept</span></code>,
+<code class="docutils literal notranslate"><span class="pre">ave</span></code> (the predicted probability with every feature at its mean),
+<code class="docutils literal notranslate"><span class="pre">n_mutated</span></code> and <code class="docutils literal notranslate"><span class="pre">n_background</span></code> (rows of each label), and <code class="docutils literal notranslate"><span class="pre">converged</span></code>
+(see <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.MODELS_HT_SCHEMA" title="gnomad.utils.constraint.regional_mutation_rate.MODELS_HT_SCHEMA"><code class="xref py py-data docutils literal notranslate"><span class="pre">MODELS_HT_SCHEMA</span></code></a>), and a <code class="docutils literal notranslate"><span class="pre">ridge_penalty</span></code> global (float64).
+<code class="docutils literal notranslate"><span class="pre">converged</span></code> is False when the solver ran out of iterations (<code class="docutils literal notranslate"><span class="pre">max_iter</span></code>),
+when the L-BFGS fit it fell back to failed, or, without a penalty, when the
+features separate the labels, even in part; each case is logged.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">screen_regional_mutation_rate_features</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_iter</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tol</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-08</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">check_separation</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#screen_regional_mutation_rate_features"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.screen_regional_mutation_rate_features" title="Permalink to this definition"></a></dt>
+<dd><p>Test each feature of each context on its own for an association with the label.</p>
+<p>This is the univariate screen of Gnocchi’s feature selection (<a class="reference external" href="https://github.com/atgu/gnomad_nc_constraint/blob/3a264effa5b1197cac6ceff5756a60585b396e10/analyze_individual_feature_effects.py#L31-L68">its code</a>).
+For each context and each of its features, an unpenalized logistic model of the
+label on that feature alone, standardized (ddof=0), is fit
+(<code class="xref py py-func docutils literal notranslate"><span class="pre">_fit_logistic()</span></code>) on the context’s rows where the label and that feature
+are defined, so a row missing another feature still counts. The Wald test of the
+feature’s coefficient gives its standard error and two-sided p-value
+(<code class="xref py py-func docutils literal notranslate"><span class="pre">_wald_test()</span></code>). Gnocchi’s screen fit statsmodels’
+<code class="docutils literal notranslate"><span class="pre">Logit.fit_regularized()</span></code>, which stops close to the same fit. <code class="docutils literal notranslate"><span class="pre">ht</span></code> is read
+twice, once to check its rows and once to collect them to the driver, so
+checkpoint it first if it is expensive to compute.</p>
+<p>By default, like Gnocchi’s, the screen doesn’t check for separation. A feature
+that separates the labels, even in part, then gets a fit that stops wherever the
+gradient falls below <code class="docutils literal notranslate"><span class="pre">tol</span></code>, with no warning: at the default <code class="docutils literal notranslate"><span class="pre">tol</span></code>, on
+contexts of up to 40,000 rows, that usually gives a large standard error and a
+p-value close to 1, but it can be small enough to select the feature, more so
+with a looser <code class="docutils literal notranslate"><span class="pre">tol</span></code> or more rows. With <code class="docutils literal notranslate"><span class="pre">check_separation</span></code>, such a fit is
+marked not converged instead (<code class="xref py py-func docutils literal notranslate"><span class="pre">_separates()</span></code>; for one feature, an exact
+check of whether every mutated row is on one side of every background row). A
+fit that doesn’t converge has a missing <code class="docutils literal notranslate"><span class="pre">coef</span></code>, <code class="docutils literal notranslate"><span class="pre">se</span></code>, and <code class="docutils literal notranslate"><span class="pre">p_value</span></code>, so a
+cutoff on the p-value never selects it, and a fit whose standard error can’t be
+computed, or isn’t finite, has a missing <code class="docutils literal notranslate"><span class="pre">se</span></code> and <code class="docutils literal notranslate"><span class="pre">p_value</span></code>. A feature with a
+single value in a context’s rows (up to rounding, <code class="xref py py-data docutils literal notranslate"><span class="pre">_CONSTANT_RTOL</span></code>), or
+none, and a context with no rows or whose rows all have one label, have no row.
+All three are counted in warnings (<code class="xref py py-func docutils literal notranslate"><span class="pre">_log_screen_fits()</span></code>). Feature values must
+be finite and labels 0 or 1, and no feature may be listed twice for a context,
+since its rows would be fit twice: anything else raises an error. The features
+screened are recorded, so a selection from the screen can check it was made from
+the features it expects.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Training Table from
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht"><code class="xref py py-func docutils literal notranslate"><span class="pre">prepare_regional_mutation_rate_training_ht()</span></code></a>.</p></li>
+<li><p><strong>max_iter</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">int</span></code>) – Maximum number of iterations of each fit (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> for an L-BFGS fallback’s budget).
+Default is 100.</p></li>
+<li><p><strong>tol</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>) – Convergence tolerance of each fit (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>). Default is 1e-8.</p></li>
+<li><p><strong>check_separation</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">bool</span></code>) – Whether to mark a fit whose feature separates the
+labels, even in part, not converged, so it gets no p-value. Default is False,
+as in Gnocchi’s screen.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Table keyed by <code class="docutils literal notranslate"><span class="pre">context</span></code> and <code class="docutils literal notranslate"><span class="pre">feature</span></code> (str) with the feature’s
+coefficient per standard deviation (<code class="docutils literal notranslate"><span class="pre">coef</span></code>), its standard error (<code class="docutils literal notranslate"><span class="pre">se</span></code>) and
+two-sided Wald p-value (<code class="docutils literal notranslate"><span class="pre">p_value</span></code>), all float64, the number of rows fit
+(<code class="docutils literal notranslate"><span class="pre">n</span></code>) and of mutated rows among them (<code class="docutils literal notranslate"><span class="pre">n_mutated</span></code>), both int32, and whether
+the fit converged (<code class="docutils literal notranslate"><span class="pre">converged</span></code>, bool). Its <code class="docutils literal notranslate"><span class="pre">features</span></code> global is the
+features screened, a dict of context to list; a single list in <code class="docutils literal notranslate"><span class="pre">ht</span></code>’s
+<code class="docutils literal notranslate"><span class="pre">features</span></code> global is recorded for each context the rows have, including any
+none of whose rows has a label. Its <code class="docutils literal notranslate"><span class="pre">check_separation</span></code> global (bool) records
+whether separating features were marked not converged.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">tune_regional_mutation_rate_penalty</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">penalties</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_iter</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tol</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-08</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#tune_regional_mutation_rate_penalty"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="Permalink to this definition"></a></dt>
+<dd><p>Get the held-out log loss of regional mutation rate models for each ridge penalty.</p>
+<p>For each penalty, context, and fold, the context’s model is fit on the rows
+outside the fold, as <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> fits it, and scored
+on the rows in it. Rows with a missing fold are only used for fitting. <code class="docutils literal notranslate"><span class="pre">ht</span></code> is
+read twice, once to check its rows and once to collect them to the driver, so
+checkpoint it first if it is expensive to compute. The penalty is a total for each
+context’s rows (see <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>), so the one chosen
+from these fits applies as is to the fit on all the rows. Fits that don’t converge
+are still scored; at a penalty of 0 that includes fits whose features separate
+the labels (see <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>). Separation depends
+only on a context and fold’s training rows, so it is checked once, at the
+smallest penalty, and a context and fold whose features separate the labels is
+logged, since a small penalty can still leave extreme rates there. Contexts and
+folds with no model, or with no held-out rows, aren’t fit, and a context and
+fold whose separation check couldn’t run is still scored. All of these are
+logged (<code class="xref py py-func docutils literal notranslate"><span class="pre">_log_tuning_fits()</span></code>). Feature values must be finite: a NaN or
+infinite value raises an error.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Training Table from
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht" title="gnomad.utils.constraint.regional_mutation_rate.prepare_regional_mutation_rate_training_ht"><code class="xref py py-func docutils literal notranslate"><span class="pre">prepare_regional_mutation_rate_training_ht()</span></code></a>, with a <code class="docutils literal notranslate"><span class="pre">fold</span></code>.</p></li>
+<li><p><strong>penalties</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">Iterable</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>]) – Ridge penalties to try, on the summed log loss of each
+context’s training rows, each finite and at least 0: a list, numpy array, or
+other iterable. Repeats are tried once.</p></li>
+<li><p><strong>max_iter</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">int</span></code>) – Maximum number of iterations of each fit (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a> for an L-BFGS fallback’s budget).
+Default is 100.</p></li>
+<li><p><strong>tol</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>) – Convergence tolerance of each fit (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>). Default is 1e-8.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Table keyed by <code class="docutils literal notranslate"><span class="pre">penalty</span></code> (float64), <code class="docutils literal notranslate"><span class="pre">context</span></code> (str), and <code class="docutils literal notranslate"><span class="pre">fold</span></code>
+(str), with the number of held-out rows with no missing label or feature
+(<code class="docutils literal notranslate"><span class="pre">n_test</span></code>, int32), their summed log loss (<code class="docutils literal notranslate"><span class="pre">log_loss</span></code>, float64), and
+whether the fit converged (<code class="docutils literal notranslate"><span class="pre">converged</span></code>, bool). A
+context and fold with no model (its training rows have only one label, or no
+feature varies) or no held-out rows has no rows, at every penalty alike, so
+each penalty’s loss is summed over the same contexts and folds. The Table is
+empty when no held-out rows could be scored.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">choose_regional_mutation_rate_penalty</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_penalty</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#choose_regional_mutation_rate_penalty"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.choose_regional_mutation_rate_penalty" title="Permalink to this definition"></a></dt>
+<dd><p>Choose the ridge penalty with the lowest held-out log loss.</p>
+<p>The log loss is summed over contexts and folds, so one penalty is chosen for
+every context; on a tie, the smaller penalty is chosen. Every penalty must have
+been scored on the same contexts, folds, and numbers of held-out rows, as
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a> does, so the summed loss ranks the
+penalties as the mean loss per held-out row does.</p>
+<p>A penalty with a tuning fit that didn’t converge isn’t chosen, with a warning:
+that fit was scored wherever its steps stopped. At a penalty of 0 that includes
+fits whose features separate the labels, which the fit marks not converged (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>), so a penalty of 0 isn’t chosen when
+a context’s features separate its labels. The whole penalty is skipped, not just
+that context and fold: the final fit of that context at that penalty would likely
+not converge either, so <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_expr()</span></code></a> would skip its model
+by default, and leaving out only that context and fold would let the others
+choose such a penalty for it. A small positive penalty isn’t skipped, since its
+fits converge, even on separated rows, where they can leave extreme rates; the
+tuning logs the contexts and folds whose features separate the labels. If every penalty has one, they are all compared,
+with a warning (<code class="xref py py-func docutils literal notranslate"><span class="pre">_penalties_to_compare()</span></code>). A warning is also logged when
+the chosen penalty is at either end of those compared, since the best one may
+then lie outside them (except below a penalty of 0); a skipped penalty beyond it
+doesn’t count.</p>
+<p>Each tuning fit is on the rows outside its fold, about half of them with two
+folds; the chosen penalty applies as is to the fit on all the rows (see
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>).</p>
+<p>Each penalty must have one row per context and fold, with a log loss: a repeated
+row, e.g. from joining two tuning runs that share a penalty, or a missing log
+loss raises an error, since it would add to or leave out of that penalty’s sum
+(<code class="xref py py-func docutils literal notranslate"><span class="pre">_check_tuning_rows()</span></code>).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Held-out log loss per penalty, with whether each fit converged
+(<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty" title="gnomad.utils.constraint.regional_mutation_rate.tune_regional_mutation_rate_penalty"><code class="xref py py-func docutils literal notranslate"><span class="pre">tune_regional_mutation_rate_penalty()</span></code></a>).</p></li>
+<li><p><strong>default_penalty</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>) – Penalty returned, as a float, with a warning, when <code class="docutils literal notranslate"><span class="pre">ht</span></code>
+is empty; finite and at least 0.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Chosen ridge penalty, on the summed log loss of each context’s rows.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">regional_mutation_rate_expr</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">features_expr</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">models_ht</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">contexts</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">missing_feature_rate</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">skip_non_converged</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#regional_mutation_rate_expr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="Permalink to this definition"></a></dt>
+<dd><p>Get a window’s regional mutation rate in each context.</p>
+<p>A window’s rate in a context is <code class="docutils literal notranslate"><span class="pre">expit(intercept</span> <span class="pre">+</span> <span class="pre">sum(coefs</span> <span class="pre">*</span> <span class="pre">(x</span> <span class="pre">-</span> <span class="pre">mean)</span> <span class="pre">/</span>
+<span class="pre">sd))</span> <span class="pre">/</span> <span class="pre">ave</span></code> of that context’s model, as in Gnocchi. Contexts without a model get
+a rate of 1.0, and contexts whose model needs a feature the window is missing get
+<code class="docutils literal notranslate"><span class="pre">missing_feature_rate</span></code>, which leaves their rates missing by default; a NaN or
+infinite feature value counts as missing.
+Models of contexts not in <code class="docutils literal notranslate"><span class="pre">contexts</span></code> are ignored. The rates are missing when
+every modeled context in <code class="docutils literal notranslate"><span class="pre">contexts</span></code> is missing one of its model’s features, so
+filtering to defined rates keeps the windows the models cover. With one feature
+list for every context, that is any window missing a feature every model uses.
+When no context in <code class="docutils literal notranslate"><span class="pre">contexts</span></code> has a model to apply, no window is covered, so
+every window’s rates are missing.</p>
+<p>Models that didn’t converge (<code class="docutils literal notranslate"><span class="pre">converged</span></code> is False) are skipped by default, with
+a warning naming them: their contexts get a rate of 1.0, as if they had no model.
+These include models whose features separate the labels, which can give rates
+far from 1 that mean nothing. With <code class="docutils literal notranslate"><span class="pre">skip_non_converged</span></code> False they are applied
+as fit, still with the warning.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Because the non-mutated sites are a sample, the model is case-control, and
+the ratio of mutation rates between a window and the average window is
+closer to the odds ratio than to this ratio of probabilities. This form
+multiplies the log-scale regional effect by about <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">-</span> <span class="pre">ave</span></code>, which pulls
+it toward 1, and caps the rate at <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">/</span> <span class="pre">ave</span></code>. That is negligible when DNMs
+are a few percent of the training rows, but not when they are a large
+share, as for CpG contexts.</p>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>features_expr</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.StructExpression.html#hail.expr.StructExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">StructExpression</span></code></a>) – Struct with the models’ feature fields, e.g. the row of a
+feature Table with one row per window.</p></li>
+<li><p><strong>models_ht</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.Table.html#hail.Table" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Table</span></code></a>) – Models Table (<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models" title="gnomad.utils.constraint.regional_mutation_rate.fit_regional_mutation_rate_models"><code class="xref py py-func docutils literal notranslate"><span class="pre">fit_regional_mutation_rate_models()</span></code></a>). It
+has one small row per context and is collected.</p></li>
+<li><p><strong>contexts</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">List</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">str</span></code>]) – Contexts to include in the rates.</p></li>
+<li><p><strong>missing_feature_rate</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Optional</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>]) – Rate of a context whose model needs a feature the
+window is missing, or None to leave it missing. Default is None: a missing
+rate is left out of the normalization factors and stays missing when the
+rates are normalized, so it can be filled afterwards, e.g. with 1.0 for no
+regional effect. A value given here is normalized like the other rates.</p></li>
+<li><p><strong>skip_non_converged</strong> (<code class="xref py py-class docutils literal notranslate"><span class="pre">bool</span></code>) – Whether to skip the models that didn’t converge, so
+their contexts get a rate of 1.0, instead of applying them. Default is True.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.expr.DictExpression.html#hail.expr.DictExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DictExpression</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Dict of each context in <code class="docutils literal notranslate"><span class="pre">contexts</span></code> to the window’s rate, missing when
+no modeled context has a rate. With <code class="docutils literal notranslate"><span class="pre">missing_feature_rate</span></code> None, the
+default, the rates of contexts missing a model feature are missing within the
+dict.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">regional_mutation_rate_normalization_factors_agg_expr</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">context_expr</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rate_expr</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">weight_expr</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#regional_mutation_rate_normalization_factors_agg_expr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr" title="Permalink to this definition"></a></dt>
+<dd><p>Get an aggregation of the weighted mean regional mutation rate per context.</p>
+<p>Each context’s factor is <code class="docutils literal notranslate"><span class="pre">sum(weight</span> <span class="pre">*</span> <span class="pre">rate)</span> <span class="pre">/</span> <span class="pre">sum(weight)</span></code> over the rows with
+a finite rate and a positive weight; dividing the rates by it makes their
+weighted mean 1. Contexts with no such rows are left out.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>context_expr</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.StringExpression.html#hail.expr.StringExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">StringExpression</span></code></a>) – Each row’s context.</p></li>
+<li><p><strong>rate_expr</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.Float64Expression.html#hail.expr.Float64Expression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Float64Expression</span></code></a>) – Each row’s regional mutation rate, e.g. from a rate Table
+looked up by locus; missing outside a window.</p></li>
+<li><p><strong>weight_expr</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.Float64Expression.html#hail.expr.Float64Expression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Float64Expression</span></code></a>) – Each row’s weight, e.g. its expected variant count.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.expr.DictExpression.html#hail.expr.DictExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DictExpression</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Aggregation expression for a dict of context to normalization factor.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr">
+<span class="sig-prename descclassname"><span class="pre">gnomad.utils.constraint.regional_mutation_rate.</span></span><span class="sig-name descname"><span class="pre">normalize_regional_mutation_rate_expr</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">rate_expr</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">normalization_factors</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../../_modules/gnomad/utils/constraint/regional_mutation_rate.html#normalize_regional_mutation_rate_expr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#gnomad.utils.constraint.regional_mutation_rate.normalize_regional_mutation_rate_expr" title="Permalink to this definition"></a></dt>
+<dd><p>Divide each context’s regional mutation rate by its normalization factor.</p>
+<p>Contexts without a factor are left unchanged.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>rate_expr</strong> (<a class="reference external" href="https://hail.is/docs/0.2/hail.expr.DictExpression.html#hail.expr.DictExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DictExpression</span></code></a>) – Dict of context to rate, e.g. from
+<a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_expr()</span></code></a>.</p></li>
+<li><p><strong>normalization_factors</strong> (<code class="xref py py-data docutils literal notranslate"><span class="pre">Union</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">Dict</span></code>[<code class="xref py py-class docutils literal notranslate"><span class="pre">str</span></code>, <code class="xref py py-class docutils literal notranslate"><span class="pre">float</span></code>], <a class="reference external" href="https://hail.is/docs/0.2/hail.expr.DictExpression.html#hail.expr.DictExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DictExpression</span></code></a>]) – Dict, or dict expression, of context to factor,
+e.g. from <a class="reference internal" href="#gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr" title="gnomad.utils.constraint.regional_mutation_rate.regional_mutation_rate_normalization_factors_agg_expr"><code class="xref py py-func docutils literal notranslate"><span class="pre">regional_mutation_rate_normalization_factors_agg_expr()</span></code></a>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://hail.is/docs/0.2/hail.expr.DictExpression.html#hail.expr.DictExpression" title="(in Hail v0.2.140)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DictExpression</span></code></a></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Dict of context to normalized rate.</p>
+</dd>
+</dl>
+</dd></dl>
+
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="ranking.html" class="btn btn-neutral float-left" title="gnomad.utils.constraint.ranking" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../file_utils.html" class="btn btn-neutral float-right" title="gnomad.utils.file_utils" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p></p>
+  </div>
+
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

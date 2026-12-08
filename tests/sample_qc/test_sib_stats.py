@@ -127,18 +127,31 @@ class TestGenerateSibStatsExpr:
         assert res.n_sib_shared_variants_raw == expected_shared
         assert res.ac_sibs_raw == expected_ac
 
-    def test_carriers_in_different_pairs_not_counted(self) -> None:
-        """
-        Test that two carriers who are siblings of others, not of each other, share nothing.
-
-        C and D are each in a pair (with A and B) but are not siblings of each other.
-        """
+    @pytest.mark.parametrize(
+        "gts, fail_adj, expected_raw, expected_adj",
+        [
+            # C and D are siblings of A and B, not of each other: nothing shared.
+            ({"C": 1, "D": 1}, [], (0, 2), (0, 2)),
+            # Pairs AB, AC and BD each share min(alt counts) = 1.
+            ({"A": 1, "B": 1, "C": 2, "D": 2}, [], (3, 6), (3, 6)),
+            # E fails adj: removed from adj ac_sibs only.
+            ({"C": 1, "D": 1, "E": 1}, ["E"], (0, 3), (0, 2)),
+        ],
+    )
+    def test_samples_in_several_pairs(
+        self,
+        gts: Dict[str, int],
+        fail_adj: List[str],
+        expected_raw: Tuple[int, int],
+        expected_adj: Tuple[int, int],
+    ) -> None:
+        """Test (shared, ac_sibs) when A and B are each in several sibling pairs."""
         res = _stats(
-            _mt(["A", "B", "C", "D"], {"C": 1, "D": 1}),
-            _sib_ht([("A", "B"), ("A", "C"), ("B", "D")]),
+            _mt(["A", "B", "C", "D", "E"], gts, fail_adj),
+            _sib_ht([("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")]),
         )
-        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 2)
-        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 2)
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == expected_raw
+        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == expected_adj
 
     def test_samples_with_sibling_missing_from_mt_excluded(self) -> None:
         """
@@ -162,32 +175,6 @@ class TestGenerateSibStatsExpr:
             _mt(["A", "B"], {"A": 1, "B": 1}), _sib_ht([("A", "B"), ("B", "A")])
         )
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
-
-    def test_multi_pair_samples_with_hom_alt(self) -> None:
-        """Test shared counts when samples in several pairs mix het and hom-alt."""
-        res = _stats(
-            _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 2, "D": 2}),
-            _sib_ht([("A", "B"), ("A", "C"), ("B", "D")]),
-        )
-        # Pairs AB, AC and BD each share min(alt counts) = 1.
-        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (3, 6)
-        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (3, 6)
-
-    def test_adj_never_exceeds_raw(self) -> None:
-        """
-        Test that adj counts never exceed raw when carriers are in several pairs.
-
-        C, D and E each pair with A or B, who do not carry, and E fails adj.
-        """
-        res = _stats(
-            _mt(["A", "B", "C", "D", "E"], {"C": 1, "D": 1, "E": 1}, fail_adj=["E"]),
-            _sib_ht([("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")]),
-        )
-        assert (res.n_sib_shared_variants_raw, res.n_sib_shared_variants_adj) == (
-            0,
-            0,
-        )
-        assert (res.ac_sibs_raw, res.ac_sibs_adj) == (3, 2)
 
     @pytest.mark.parametrize(
         "samples, pairs, gts, fail_adj",

@@ -1276,13 +1276,13 @@ def generate_sib_stats_expr(
         sample_pairs[mt.s].sib_idxs,
         hl.empty_array(sample_pairs.sib_idxs.dtype.element_type),
     )
+    in_pair = hl.len(sib_idxs) > 0
 
-    # Create sibling sharing counters. A sample in several pairs counts in each.
     sib_stats = hl.struct(
         **{
             f"n_sib_shared_variants_{name}": hl.sum(
                 hl.agg.filter(
-                    expr,
+                    expr & in_pair,
                     hl.agg.explode(
                         lambda idx: hl.agg.group_by(
                             idx,
@@ -1299,11 +1299,10 @@ def generate_sib_stats_expr(
         }
     )
 
-    # Each sibling's alleles are counted once, however many pairs it is in.
     sib_stats = sib_stats.annotate(
         **{
             f"ac_sibs_{name}": hl.agg.filter(
-                expr & (hl.len(sib_idxs) > 0), hl.agg.sum(mt.GT.n_alt_alleles())
+                expr & in_pair, hl.agg.sum(mt.GT.n_alt_alleles())
             )
             for name, expr in strata.items()
         }

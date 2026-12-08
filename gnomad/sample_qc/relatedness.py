@@ -1220,9 +1220,10 @@ def generate_sib_stats_expr(
     .. note::
 
         This function expects that the `mt` has either been split or filtered to only bi-allelics.
-        Each sample is assigned to at most one sibling pair. Samples left without a
-        pair, including those whose sibling is not in `mt`, are excluded from all
-        counts.
+        Every sibling pair with both samples in `mt` is counted, so a sample with
+        several siblings contributes to each of its pairs in
+        ``n_sib_shared_variants``, but only once to ``ac_sibs``. Samples in no such
+        pair are excluded from all counts.
 
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)
@@ -1255,50 +1256,54 @@ def generate_sib_stats_expr(
             " variants in autosomes will be counted."
         )
 
-    # If a sample is in sib_ht more than one time, keep only one of the sibling pairs
-    # First filter to only samples found in mt to keep as many pairs as possible
+    # Keep every pair with both samples in mt, once per unordered pair.
     s_to_keep = mt.aggregate_cols(hl.agg.collect_as_set(mt.s), _localize=False)
     sib_ht = sib_ht.filter(
         s_to_keep.contains(sib_ht[i_col].s) & s_to_keep.contains(sib_ht[j_col].s)
     )
-    sib_ht = sib_ht.add_index("sib_idx")
-    sib_ht = sib_ht.annotate(sibs=[sib_ht[i_col].s, sib_ht[j_col].s])
-    sib_ht = sib_ht.explode("sibs")
-    sib_ht = sib_ht.group_by("sibs").aggregate(
-        sib_idx=(hl.agg.take(sib_ht.sib_idx, 1, ordering=sib_ht.sib_idx)[0])
-    )
-    sib_ht = sib_ht.group_by(sib_ht.sib_idx).aggregate(sibs=hl.agg.collect(sib_ht.sibs))
-    sib_ht = sib_ht.filter(hl.len(sib_ht.sibs) == 2).persist()
-
+    pairs = sib_ht.key_by(sibs=hl.sorted([sib_ht[i_col].s, sib_ht[j_col].s])).select()
+    pairs = pairs.distinct().add_index("sib_idx").persist()
     logger.info(
-        "Generating sibling variant sharing counts using %d pairs.", sib_ht.count()
+        "Generating sibling variant sharing counts using %d pairs.", pairs.count()
     )
-    sib_ht = sib_ht.explode("sibs").key_by("sibs")[mt.s]
 
-    # Create sibling sharing counters
+    # Map each sample to all of its pairs; samples in no pair get an empty array.
+    pairs = pairs.key_by().explode("sibs")
+    sample_pairs = pairs.group_by(pairs.sibs).aggregate(
+        sib_idxs=hl.agg.collect(pairs.sib_idx)
+    )
+    sib_idxs = hl.or_else(
+        sample_pairs[mt.s].sib_idxs,
+        hl.empty_array(sample_pairs.sib_idxs.dtype.element_type),
+    )
+
+    # Create sibling sharing counters. A sample in several pairs counts in each.
     sib_stats = hl.struct(
         **{
             f"n_sib_shared_variants_{name}": hl.sum(
                 hl.agg.filter(
-                    # Samples without a kept pair have missing sib_idx; group_by
-                    # would pool them into one pseudo-pair.
-                    expr & hl.is_defined(sib_ht.sib_idx),
-                    hl.agg.group_by(
-                        sib_ht.sib_idx,
-                        hl.or_missing(
-                            hl.agg.sum(hl.is_defined(mt.GT)) == 2,
-                            hl.agg.min(_get_alt_count(mt.locus, mt.GT, is_female)),
+                    expr,
+                    hl.agg.explode(
+                        lambda idx: hl.agg.group_by(
+                            idx,
+                            hl.or_missing(
+                                hl.agg.sum(hl.is_defined(mt.GT)) == 2,
+                                hl.agg.min(_get_alt_count(mt.locus, mt.GT, is_female)),
+                            ),
                         ),
+                        sib_idxs,
                     ),
                 ).values()
-            ) for name, expr in strata.items()
+            )
+            for name, expr in strata.items()
         }
     )
 
+    # Each sibling's alleles are counted once, however many pairs it is in.
     sib_stats = sib_stats.annotate(
         **{
             f"ac_sibs_{name}": hl.agg.filter(
-                expr & hl.is_defined(sib_ht.sib_idx), hl.agg.sum(mt.GT.n_alt_alleles())
+                expr & (hl.len(sib_idxs) > 0), hl.agg.sum(mt.GT.n_alt_alleles())
             )
             for name, expr in strata.items()
         }

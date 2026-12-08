@@ -104,23 +104,45 @@ class TestGenerateSibStatsExpr:
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
         assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 1)
 
-    def test_samples_in_dropped_pairs_not_pooled(self) -> None:
-        """
-        Test that samples whose pair was dropped are not counted as a pair.
+    @pytest.mark.parametrize(
+        "gts, expected_shared, expected_ac",
+        [
+            # Siblings outside the first-listed pair still share.
+            ({"A": 1, "C": 1}, 1, 2),
+            ({"B": 1, "C": 1}, 1, 2),
+            # All three het: each of the three pairs shares one allele, and each
+            # sibling's allele is counted once in ac_sibs.
+            ({"A": 1, "B": 1, "C": 1}, 3, 3),
+            # A single hom-alt sibling shares with no one.
+            ({"A": 2}, 0, 2),
+        ],
+    )
+    def test_three_siblings_counts_all_pairs(
+        self, gts: Dict[str, int], expected_shared: int, expected_ac: int
+    ) -> None:
+        """Test that every pair among three siblings is counted."""
+        res = _stats(
+            _mt(["A", "B", "C"], gts), _sib_ht([("A", "B"), ("A", "C"), ("B", "C")])
+        )
+        assert res.n_sib_shared_variants_raw == expected_shared
+        assert res.ac_sibs_raw == expected_ac
 
-        A and B are in several pairs, so only (A, B) is kept and C and D have no
-        pair. Two such unrelated carriers must not count as a shared variant.
+    def test_carriers_in_different_pairs_not_counted(self) -> None:
+        """
+        Test that two carriers who are siblings of others, not of each other, share nothing.
+
+        C and D are each in a pair (with A and B) but are not siblings of each other.
         """
         res = _stats(
             _mt(["A", "B", "C", "D"], {"C": 1, "D": 1}),
             _sib_ht([("A", "B"), ("A", "C"), ("B", "D")]),
         )
-        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 0)
-        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 0)
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 2)
+        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 2)
 
-    def test_samples_with_sibling_missing_from_mt_not_pooled(self) -> None:
+    def test_samples_with_sibling_missing_from_mt_excluded(self) -> None:
         """
-        Test that samples whose sibling is absent from the MT are not counted as a pair.
+        Test that samples whose sibling is absent from the MT are excluded.
 
         The pairs (A, X) and (B, Y) are dropped because X and Y are not in the MT.
         """
@@ -129,28 +151,112 @@ class TestGenerateSibStatsExpr:
         )
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 0)
 
-    def test_pairless_carriers_beside_kept_pair(self) -> None:
-        """Test that pairless carriers do not add to a kept pair's shared count."""
+    def test_sample_in_no_pair_excluded(self) -> None:
+        """Test that a carrier in no sibling pair adds to neither count."""
+        res = _stats(_mt(["A", "B", "F"], {"A": 1, "F": 1}), _sib_ht([("A", "B")]))
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (0, 1)
+
+    def test_repeated_pair_counted_once(self) -> None:
+        """Test that a pair listed as both (A, B) and (B, A) is counted once."""
+        res = _stats(
+            _mt(["A", "B"], {"A": 1, "B": 1}), _sib_ht([("A", "B"), ("B", "A")])
+        )
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
+
+    def test_multi_pair_samples_with_hom_alt(self) -> None:
+        """Test shared counts when samples in several pairs mix het and hom-alt."""
         res = _stats(
             _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 2, "D": 2}),
             _sib_ht([("A", "B"), ("A", "C"), ("B", "D")]),
         )
-        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
-        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (1, 2)
+        # Pairs AB, AC and BD each share min(alt counts) = 1.
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (3, 6)
+        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (3, 6)
 
-    def test_dropped_pair_samples_do_not_inflate_adj_over_raw(self) -> None:
+    def test_adj_never_exceeds_raw(self) -> None:
         """
-        Test that adj shared counts never exceed raw when pairless samples carry.
+        Test that adj counts never exceed raw when carriers are in several pairs.
 
-        With three pairless carriers, a pooled group has three raw GTs (not counted)
-        but two adj GTs (counted), giving adj > raw.
+        C, D and E each pair with A or B, who do not carry, and E fails adj.
         """
         res = _stats(
             _mt(["A", "B", "C", "D", "E"], {"C": 1, "D": 1, "E": 1}, fail_adj=["E"]),
             _sib_ht([("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")]),
         )
-        assert res.n_sib_shared_variants_adj <= res.n_sib_shared_variants_raw
         assert (res.n_sib_shared_variants_raw, res.n_sib_shared_variants_adj) == (
             0,
             0,
         )
+        assert (res.ac_sibs_raw, res.ac_sibs_adj) == (3, 2)
+
+    @pytest.mark.parametrize(
+        "samples, pairs, gts, fail_adj",
+        [
+            # AC == 2: two of three siblings, the pair listed last.
+            (
+                ["A", "B", "C"],
+                [("A", "B"), ("A", "C"), ("B", "C")],
+                {"B": 1, "C": 1},
+                [],
+            ),
+            # AC == 2: carriers who are siblings of others, not of each other.
+            (
+                ["A", "B", "C", "D"],
+                [("A", "B"), ("A", "C"), ("B", "D")],
+                {"C": 1, "D": 1},
+                [],
+            ),
+            # AC == 2: a sibling and an unrelated sample.
+            (["A", "B", "F"], [("A", "B")], {"A": 1, "F": 1}, []),
+            # AC == 2: one hom-alt sibling with several siblings.
+            (["A", "B", "C"], [("A", "B"), ("A", "C"), ("B", "C")], {"A": 2}, []),
+            # AC == 2: siblings whose pair is listed twice.
+            (["A", "B"], [("A", "B"), ("B", "A")], {"A": 1, "B": 1}, []),
+            # AC == 2 in raw only: one sibling of a sharing pair fails adj.
+            (["A", "B", "C"], [("A", "B"), ("A", "C")], {"A": 1, "B": 1}, ["B"]),
+            # AC == 3: three siblings, all het.
+            (
+                ["A", "B", "C"],
+                [("A", "B"), ("A", "C"), ("B", "C")],
+                {"A": 1, "B": 1, "C": 1},
+                [],
+            ),
+            # AC == 3: carriers in several pairs, one failing adj.
+            (
+                ["A", "B", "C", "D", "E"],
+                [("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")],
+                {"C": 1, "D": 1, "E": 1},
+                ["E"],
+            ),
+        ],
+    )
+    def test_invariants(
+        self,
+        samples: List[str],
+        pairs: List[Tuple[str, str]],
+        gts: Dict[str, int],
+        fail_adj: List[str],
+    ) -> None:
+        """
+        Test the invariants that sibling singleton labels rely on.
+
+        At a site with two alt alleles (AC == 2), at most one pair can share the
+        variant, and a shared variant means both alleles are in siblings. One
+        sibling alt allele can never be shared, and adj counts never exceed raw.
+        """
+        res = _stats(_mt(samples, gts, fail_adj), _sib_ht(pairs))
+        ac = {
+            "raw": sum(gts.values()),
+            "adj": sum(n for s, n in gts.items() if s not in fail_adj),
+        }
+        for s in ["raw", "adj"]:
+            shared = res[f"n_sib_shared_variants_{s}"]
+            ac_sibs = res[f"ac_sibs_{s}"]
+            if ac[s] == 2:
+                assert shared <= 1
+                if shared == 1:
+                    assert ac_sibs == 2
+            if ac_sibs <= 1:
+                assert shared == 0
+        assert res.n_sib_shared_variants_adj <= res.n_sib_shared_variants_raw
+        assert res.ac_sibs_adj <= res.ac_sibs_raw

@@ -101,7 +101,8 @@ https://packaging.python.org/guides/distributing-packages-using-setuptools/#pack
   git push origin v<version>
   ```
 
-- When a `v<VERSION_NUMBER>` tag is pushed to GitHub, an Actions workflow will automatically publish the tagged code to PyPI.
+- When a `v<VERSION_NUMBER>` tag is pushed to GitHub, the "Publish to PyPI" Actions workflow builds and tests the tagged code, then waits for approval before publishing it to PyPI.
+  A reviewer for the `pypi` environment must approve the run from its page on the [Actions tab](https://github.com/broadinstitute/gnomad_methods/actions).
 
   New releases will automatically be posted in the #gnomad_notifications Slack channel (via the RSS Slack app).
 

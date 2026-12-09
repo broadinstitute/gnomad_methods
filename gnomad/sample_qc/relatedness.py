@@ -1221,10 +1221,10 @@ def generate_sib_stats_expr(
     .. note::
 
         This function expects that the `mt` has either been split or filtered to only bi-allelics.
-        Every sibling pair with both samples in `mt` is counted, so a sample with
-        several siblings contributes to each of its pairs in
-        ``n_sib_shared_variants``, but only once to ``ac_sibs``. Samples in no such
-        pair are excluded from all counts.
+        Every sibling pair with both samples in `mt` is counted. A sample with
+        several siblings adds to ``n_sib_shared_variants`` once for each of its
+        pairs, but to ``ac_sibs`` only once. Samples not in any such pair are left
+        out of all counts.
 
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)
@@ -1262,7 +1262,8 @@ def generate_sib_stats_expr(
             " variants in autosomes will be counted."
         )
 
-    # Keep every pair with both samples in mt, once per unordered pair.
+    # Keep sibling pairs whose samples are both in mt, and list each pair once even
+    # if it appears as both (A, B) and (B, A).
     s_to_keep = mt.aggregate_cols(hl.agg.collect_as_set(mt.s), _localize=False)
     sib_ht = sib_ht.filter(
         s_to_keep.contains(sib_ht[i_col].s) & s_to_keep.contains(sib_ht[j_col].s)
@@ -1273,7 +1274,7 @@ def generate_sib_stats_expr(
         "Generating sibling variant sharing counts using %d pairs.", pairs.count()
     )
 
-    # Map each sample to all of its pairs; samples in no pair get an empty array.
+    # List the pair indices for each sample. Samples in no pair get an empty list.
     pairs = pairs.key_by().explode("sibs")
     sample_pairs = pairs.group_by(pairs.sibs).aggregate(
         sib_idxs=hl.agg.collect(pairs.sib_idx)

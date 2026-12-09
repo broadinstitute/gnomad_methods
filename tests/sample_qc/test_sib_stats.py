@@ -37,7 +37,8 @@ def _mt(
     Build a one-variant autosomal MatrixTable.
 
     :param samples: Sample IDs (columns).
-    :param gts: Alt allele count per carrier; other samples get a missing GT.
+    :param gts: Alt allele count (0, 1 or 2) per sample; samples not listed get a
+        missing GT.
     :param fail_adj: Samples whose entry fails adj.
     :return: MatrixTable with ``GT`` and ``adj`` entries.
     """
@@ -87,9 +88,9 @@ class TestGenerateSibStatsExpr:
         [
             # Both siblings het: one shared allele.
             ({"A": 1, "B": 1}, 1, 2),
-            # Het and hom-alt: shared count is the minimum.
+            # One het, one hom-alt: they share one allele (the smaller alt count).
             ({"A": 1, "B": 2}, 1, 3),
-            # Both hom-alt.
+            # Both hom-alt: they share two alleles.
             ({"A": 2, "B": 2}, 2, 4),
             # Only one sibling carries the variant.
             ({"A": 1}, 0, 1),
@@ -100,13 +101,13 @@ class TestGenerateSibStatsExpr:
     def test_shared_counts(
         self, gts: Dict[str, int], expected_shared: int, expected_ac: int
     ) -> None:
-        """Test shared and sibling AC counts for independent sibling pairs."""
+        """Test shared allele counts and sibling AC for two separate sibling pairs."""
         res = _stats(_mt(["A", "B", "C", "D"], gts), _sib_ht([("A", "B"), ("C", "D")]))
         assert res.n_sib_shared_variants_raw == expected_shared
         assert res.ac_sibs_raw == expected_ac
 
     def test_adj_stratum(self) -> None:
-        """Test that a sibling failing adj removes the pair from adj counts only."""
+        """Test that a pair with a sibling failing adj shares in raw but not adj."""
         res = _stats(
             _mt(["A", "B"], {"A": 1, "B": 1}, fail_adj=["B"]), _sib_ht([("A", "B")])
         )
@@ -114,7 +115,7 @@ class TestGenerateSibStatsExpr:
         assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 1)
 
     def test_adj_stratum_mixed_pairs(self) -> None:
-        """Test that one pair failing adj leaves another pair's adj count intact."""
+        """Test that one sibling failing adj doesn't change another pair's adj count."""
         res = _stats(
             _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 1, "D": 1}, fail_adj=["D"]),
             _sib_ht([("A", "B"), ("C", "D")]),
@@ -125,7 +126,7 @@ class TestGenerateSibStatsExpr:
     @pytest.mark.parametrize(
         "gts, expected_shared, expected_ac",
         [
-            # Siblings outside the first-listed pair still share.
+            # A-C and B-C share even though A-B is the first listed pair.
             ({"A": 1, "C": 1}, 1, 2),
             ({"B": 1, "C": 1}, 1, 2),
             # All three het: each of the three pairs shares one allele, and each
@@ -150,9 +151,9 @@ class TestGenerateSibStatsExpr:
         [
             # C and D are siblings of A and B, not of each other: nothing shared.
             ({"C": 1, "D": 1}, [], (0, 2), (0, 2)),
-            # Pairs AB, AC and BD each share min(alt counts) = 1.
+            # Pairs A-B, A-C and B-D each share one allele.
             ({"A": 1, "B": 1, "C": 2, "D": 2}, [], (3, 6), (3, 6)),
-            # E fails adj: removed from adj ac_sibs only.
+            # E fails adj, so only adj ac_sibs drops.
             ({"C": 1, "D": 1, "E": 1}, ["E"], (0, 3), (0, 2)),
         ],
     )
@@ -163,7 +164,7 @@ class TestGenerateSibStatsExpr:
         expected_raw: Tuple[int, int],
         expected_adj: Tuple[int, int],
     ) -> None:
-        """Test (shared, ac_sibs) when A and B are each in several sibling pairs."""
+        """Test shared count and sibling AC when A and B each have several siblings."""
         res = _stats(
             _mt(["A", "B", "C", "D", "E"], gts, fail_adj),
             _sib_ht([("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")]),
@@ -197,7 +198,7 @@ class TestGenerateSibStatsExpr:
     @pytest.mark.parametrize(
         "samples, pairs, gts, fail_adj, expected_raw, expected_adj",
         [
-            # Chain: A-B and B-C share, A-C not listed. All three count.
+            # A-B and B-C are listed pairs but A-C is not: all three still count.
             (
                 ["A", "B", "C"],
                 [("A", "B"), ("B", "C")],
@@ -206,7 +207,7 @@ class TestGenerateSibStatsExpr:
                 3,
                 3,
             ),
-            # Two unrelated pairs each share.
+            # Two separate pairs that each share: all four count.
             (
                 ["A", "B", "C", "D"],
                 [("A", "B"), ("C", "D")],
@@ -233,11 +234,11 @@ class TestGenerateSibStatsExpr:
                 2,
                 2,
             ),
-            # Carrier G in no pair does not count.
+            # G carries the variant but has no siblings: G does not count.
             (["A", "B", "G"], [("A", "B")], {"A": 1, "B": 1, "G": 1}, [], 2, 2),
-            # Hom-alt carrier counts once, so the count is below AC (3).
+            # A is hom-alt but counts as one sample, so the count (2) is below AC (3).
             (["A", "B"], [("A", "B")], {"A": 2, "B": 1}, [], 2, 2),
-            # B fails adj: A and C lose their only carrier sibling in adj.
+            # B fails adj, so in adj neither A nor C has a sibling who carries it.
             (
                 ["A", "B", "C"],
                 [("A", "B"), ("B", "C")],
@@ -257,7 +258,7 @@ class TestGenerateSibStatsExpr:
         expected_raw: int,
         expected_adj: int,
     ) -> None:
-        """Test the number of carriers with at least one carrier sibling."""
+        """Test the count of carriers whose sibling also carries the variant."""
         res = _stats(
             _mt(samples, gts, fail_adj), _sib_ht(pairs), count_sharing_carriers=True
         )
@@ -272,14 +273,14 @@ class TestGenerateSibStatsExpr:
     @pytest.mark.parametrize(
         "samples, pairs, gts, fail_adj",
         [
-            # AC == 2: two of three siblings, the pair listed last.
+            # AC == 2: B and C carry it, and B-C is the last listed pair.
             (
                 ["A", "B", "C"],
                 [("A", "B"), ("A", "C"), ("B", "C")],
                 {"B": 1, "C": 1},
                 [],
             ),
-            # AC == 2: carriers who are siblings of others, not of each other.
+            # AC == 2: C and D carry it but are not siblings of each other.
             (
                 ["A", "B", "C", "D"],
                 [("A", "B"), ("A", "C"), ("B", "D")],
@@ -288,14 +289,13 @@ class TestGenerateSibStatsExpr:
             ),
             # AC == 2: a sibling and an unrelated sample.
             (["A", "B", "F"], [("A", "B")], {"A": 1, "F": 1}, []),
-            # AC == 2: one hom-alt sibling with several siblings.
+            # AC == 2: A is hom-alt and has two siblings.
             (["A", "B", "C"], [("A", "B"), ("A", "C"), ("B", "C")], {"A": 2}, []),
-            # AC == 2: siblings whose pair is listed twice.
+            # AC == 2: the A-B pair is listed twice.
             (["A", "B"], [("A", "B"), ("B", "A")], {"A": 1, "B": 1}, []),
-            # AC == 2 in raw only: one sibling of a sharing pair fails adj.
+            # AC == 2 in raw only: B fails adj, so adj AC is 1.
             (["A", "B", "C"], [("A", "B"), ("A", "C")], {"A": 1, "B": 1}, ["B"]),
-            # Raw AC == 3, adj AC == 2 (E fails adj): checks adj <= raw and the adj
-            # AC == 2 rules.
+            # Raw AC 3, adj AC 2 (E fails adj): checks the AC == 2 rules in adj.
             (
                 ["A", "B", "C", "D", "E"],
                 [("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")],
@@ -317,14 +317,15 @@ class TestGenerateSibStatsExpr:
         At a site with two alt alleles (AC == 2):
 
             - At most one sibling pair can share the variant.
-            - If a pair shares it, both alleles are in siblings, and both carriers
-              count as sharing with a sibling.
+            - If a pair shares it, both alt alleles are in that pair, and both
+              carriers count as sharing with a sibling.
 
         At any site:
 
-            - A single sibling alt allele can never be shared.
+            - If siblings carry only one alt allele in total, no pair can share the
+              variant.
             - The number of carriers sharing with a sibling is at most the number of
-              sibling alt alleles.
+              alt alleles in siblings.
             - Adj counts are never larger than raw counts.
         """
         res = _stats(
@@ -354,7 +355,7 @@ class TestGenerateSibStats:
     """Test suite for the `generate_sib_stats` wrapper."""
 
     def test_sharing_carriers_per_row(self) -> None:
-        """Test that the wrapper passes ``count_sharing_carriers`` and counts each row."""
+        """Test the wrapper's ``count_sharing_carriers`` option on a two-row MT."""
         mt1 = _mt(["A", "B"], {"A": 1, "B": 1})
         mt2 = _mt(["A", "B"], {"A": 1})
         mt2 = mt2.key_rows_by(

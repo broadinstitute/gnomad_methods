@@ -365,6 +365,7 @@ def generate_sib_stats(
     relationship_col: str = "relationship",
     autosomes_only: bool = True,
     bi_allelic_only: bool = True,
+    count_sharing_carriers: bool = False,
 ) -> hl.Table:
     """
     Generate a hail table with counts of variants shared by pairs of siblings in `relatedness_ht`.
@@ -389,6 +390,8 @@ def generate_sib_stats(
     :param relationship_col: Column containing the relationship for the sample pair as defined in this module constants.
     :param autosomes_only: If set, only autosomal intervals are used.
     :param bi_allelic_only: If set, only bi-allelic sites are used for the computation
+    :param count_sharing_carriers: Whether to add ``n_sib_sharing_carriers_{stratum}``.
+        See `generate_sib_stats_expr`. Default is False.
     :return: A Table with the sibling shared variant counts
     """
     if autosomes_only:
@@ -414,6 +417,7 @@ def generate_sib_stats(
             i_col=i_col,
             j_col=j_col,
             strata={"raw": True, "adj": mt.adj},
+            count_sharing_carriers=count_sharing_carriers,
         )
     ).rows()
 

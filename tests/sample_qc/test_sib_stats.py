@@ -56,16 +56,24 @@ def _mt(
     return mt
 
 
-def _stats(mt: hl.MatrixTable, sib_ht: hl.Table) -> hl.Struct:
+def _stats(
+    mt: hl.MatrixTable, sib_ht: hl.Table, count_sharing_carriers: bool = False
+) -> hl.Struct:
     """
     Run ``generate_sib_stats_expr`` with raw and adj strata on the single row.
 
     :param mt: Input MatrixTable.
     :param sib_ht: Sibling pairs Table.
+    :param count_sharing_carriers: Passed to ``generate_sib_stats_expr``.
     :return: Struct of sibling sharing counts.
     """
     ht = mt.select_rows(
-        **generate_sib_stats_expr(mt, sib_ht, strata={"raw": True, "adj": mt.adj})
+        **generate_sib_stats_expr(
+            mt,
+            sib_ht,
+            strata={"raw": True, "adj": mt.adj},
+            count_sharing_carriers=count_sharing_carriers,
+        )
     ).rows()
     return ht.collect()[0]
 
@@ -186,6 +194,81 @@ class TestGenerateSibStatsExpr:
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
 
     @pytest.mark.parametrize(
+        "samples, pairs, gts, fail_adj, expected_raw, expected_adj",
+        [
+            # Chain: A-B and B-C share, A-C not listed. All three count.
+            (
+                ["A", "B", "C"],
+                [("A", "B"), ("B", "C")],
+                {"A": 1, "B": 1, "C": 1},
+                [],
+                3,
+                3,
+            ),
+            # Two unrelated pairs each share.
+            (
+                ["A", "B", "C", "D"],
+                [("A", "B"), ("C", "D")],
+                {"A": 1, "B": 1, "C": 1, "D": 1},
+                [],
+                4,
+                4,
+            ),
+            # Three siblings, all pairs listed: each carrier counted once.
+            (
+                ["A", "B", "C"],
+                [("A", "B"), ("A", "C"), ("B", "C")],
+                {"A": 1, "B": 1, "C": 1},
+                [],
+                3,
+                3,
+            ),
+            # D's only sibling F is not a carrier: D does not count.
+            (
+                ["A", "B", "C", "D", "F"],
+                [("A", "B"), ("A", "C"), ("D", "F")],
+                {"A": 1, "B": 1, "C": 1, "D": 1},
+                [],
+                3,
+                3,
+            ),
+            # Carrier G in no pair does not count.
+            (["A", "B", "G"], [("A", "B")], {"A": 1, "B": 1, "G": 1}, [], 2, 2),
+            # Hom-alt carrier counts once, so the count is below AC (3).
+            (["A", "B"], [("A", "B")], {"A": 2, "B": 1}, [], 2, 2),
+            # B fails adj: A and C lose their only carrier sibling in adj.
+            (
+                ["A", "B", "C"],
+                [("A", "B"), ("B", "C")],
+                {"A": 1, "B": 1, "C": 1},
+                ["B"],
+                3,
+                0,
+            ),
+        ],
+    )
+    def test_sharing_carriers(
+        self,
+        samples: List[str],
+        pairs: List[Tuple[str, str]],
+        gts: Dict[str, int],
+        fail_adj: List[str],
+        expected_raw: int,
+        expected_adj: int,
+    ) -> None:
+        """Test the number of carriers with at least one carrier sibling."""
+        res = _stats(
+            _mt(samples, gts, fail_adj), _sib_ht(pairs), count_sharing_carriers=True
+        )
+        assert res.n_sib_sharing_carriers_raw == expected_raw
+        assert res.n_sib_sharing_carriers_adj == expected_adj
+
+    def test_sharing_carriers_off_by_default(self) -> None:
+        """Test that ``n_sib_sharing_carriers`` is only added when requested."""
+        res = _stats(_mt(["A", "B"], {"A": 1, "B": 1}), _sib_ht([("A", "B")]))
+        assert "n_sib_sharing_carriers_raw" not in res
+
+    @pytest.mark.parametrize(
         "samples, pairs, gts, fail_adj",
         [
             # AC == 2: two of three siblings, the pair listed last.
@@ -233,8 +316,12 @@ class TestGenerateSibStatsExpr:
         At a site with two alt alleles (AC == 2), at most one pair can share the
         variant, and a shared variant means both alleles are in siblings. One
         sibling alt allele can never be shared, and adj counts never exceed raw.
+        At AC == 2, one shared allele means both carriers share with a sibling,
+        and sharing carriers never outnumber sibling alt alleles.
         """
-        res = _stats(_mt(samples, gts, fail_adj), _sib_ht(pairs))
+        res = _stats(
+            _mt(samples, gts, fail_adj), _sib_ht(pairs), count_sharing_carriers=True
+        )
         ac = {
             "raw": sum(gts.values()),
             "adj": sum(n for s, n in gts.items() if s not in fail_adj),
@@ -246,7 +333,11 @@ class TestGenerateSibStatsExpr:
                 assert shared <= 1
                 if shared == 1:
                     assert ac_sibs == 2
+            sharing = res[f"n_sib_sharing_carriers_{s}"]
+            if ac[s] == 2:
+                assert (shared == 1) == (sharing == 2)
             if ac_sibs <= 1:
                 assert shared == 0
+            assert sharing <= ac_sibs
         assert res.n_sib_shared_variants_adj <= res.n_sib_shared_variants_raw
         assert res.ac_sibs_adj <= res.ac_sibs_raw

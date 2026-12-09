@@ -1226,6 +1226,9 @@ def generate_sib_stats_expr(
         pairs, but to ``ac_sibs`` only once. Samples not in any such pair are left
         out of all counts.
 
+        Every pair in `sib_ht` is treated as a full-sibling pair. Remove unreliable
+        pairs first, for example siblings whose other siblings don't match.
+
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)
     :param i_col: Column containing the 1st sample of the pair in the relationship table

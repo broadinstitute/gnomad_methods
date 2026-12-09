@@ -15,7 +15,12 @@ RUN wget https://github.com/samtools/samtools/releases/download/1.7/samtools-1.7
 
 WORKDIR /opt/vep/
 
-RUN git clone https://github.com/Ensembl/VEP_plugins.git Plugins/
-RUN git clone -b grch38 https://github.com/konradjk/loftee.git && mv /opt/vep/loftee/* /opt/vep/Plugins/
+# Pin VEP_plugins (release/115) and LOFTEE (grch38) to fixed commits, so rebuilds
+# get the same code.
+RUN git clone -b release/115 https://github.com/Ensembl/VEP_plugins.git Plugins/ && \
+  git -C Plugins checkout 45a35485281f17d39e0e86137c75a15ed85a8d8d
+RUN git clone -b grch38 https://github.com/konradjk/loftee.git && \
+  git -C loftee checkout a46b502a68c812c8ae0c5a5721c0603fe81cae8d && \
+  mv /opt/vep/loftee/* /opt/vep/Plugins/
 
 USER vep

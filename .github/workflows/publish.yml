@@ -7,19 +7,16 @@ on:
 permissions:
   contents: read
 jobs:
-  publish-release:
-    name: Publish release
+  # Build and test without publishing rights, so dependency and test code never
+  # runs with id-token or contents write access.
+  build:
+    name: Build and test
     runs-on: ubuntu-latest
-    # Protected environment; PyPI's Trusted Publisher is bound to it.
-    environment:
-      name: pypi
-      url: https://pypi.org/p/gnomad
-    permissions:
-      contents: write # Create the GitHub Release.
-      id-token: write # PyPI Trusted Publishing (OIDC).
     steps:
       - name: Checkout
         uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
+        with:
+          persist-credentials: false
       - name: Validate version
         run: |
           package_version=$(grep 'version' setup.py | sed -E 's|.*([0-9]+\.[0-9]+\.[0-9]+).*|\1|')
@@ -61,8 +58,36 @@ jobs:
         run: python -m pytest
       - name: Create distributions
         run: python setup.py sdist bdist_wheel
+      - name: Upload distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    # Protected environment; PyPI's Trusted Publisher is bound to it.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/gnomad
+    permissions:
+      id-token: write # PyPI Trusted Publishing (OIDC).
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist/
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+  github-release:
+    name: Create GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the GitHub Release.
+    steps:
       - name: Create GitHub Release
         uses: actions/github-script@211cb3fefb35a799baa5156f9321bb774fe56294 # v5.2.0
         with:

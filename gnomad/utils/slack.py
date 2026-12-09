@@ -79,7 +79,10 @@ class SlackClient:
         """
         Send a file to Slack channel(s) and/or user(s).
 
-        :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@', as a Slack member ID or unique display name) to send message to
+        :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send message to.
+            Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
+            and can change, so a name may reach someone other than intended; a name
+            shared by several users raises an error.
         :param file: Path of file to upload
         :param content: File content to upload
         :param filename: Filename of file
@@ -125,7 +128,10 @@ class SlackClient:
         """
         Send a message to Slack channel(s) and/or user(s).
 
-        :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@', as a Slack member ID or unique display name) to send message to
+        :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send message to.
+            Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
+            and can change, so a name may reach someone other than intended; a name
+            shared by several users raises an error.
         :param message: Message content (long messages will be converted to snippets)
         :param icon_emoji: Emoji to use as icon for message
         """
@@ -170,7 +176,10 @@ def slack_notifications(token: str, to: typing.Union[str, typing.Iterable[str]])
             run_analysis()
 
     :param token: Slack API token
-    :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@', as a Slack member ID or unique display name) to send notification to
+    :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send notification to.
+        Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
+        and can change, so a name may reach someone other than intended; a name
+        shared by several users raises an error.
     """
     process = os.path.basename(sys.argv[0])
     try:

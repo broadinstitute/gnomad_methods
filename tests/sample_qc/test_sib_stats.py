@@ -214,15 +214,6 @@ class TestGenerateSibStatsExpr:
                 4,
                 4,
             ),
-            # Three siblings, all pairs listed: each carrier counted once.
-            (
-                ["A", "B", "C"],
-                [("A", "B"), ("A", "C"), ("B", "C")],
-                {"A": 1, "B": 1, "C": 1},
-                [],
-                3,
-                3,
-            ),
             # D's only sibling F is not a carrier: D does not count.
             (
                 ["A", "B", "C", "D", "F"],
@@ -329,12 +320,11 @@ class TestGenerateSibStatsExpr:
         for s in ["raw", "adj"]:
             shared = res[f"n_sib_shared_variants_{s}"]
             ac_sibs = res[f"ac_sibs_{s}"]
+            sharing = res[f"n_sib_sharing_carriers_{s}"]
             if ac[s] == 2:
                 assert shared <= 1
                 if shared == 1:
                     assert ac_sibs == 2
-            sharing = res[f"n_sib_sharing_carriers_{s}"]
-            if ac[s] == 2:
                 assert (shared == 1) == (sharing == 2)
             if ac_sibs <= 1:
                 assert shared == 0

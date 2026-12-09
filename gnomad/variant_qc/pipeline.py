@@ -1,10 +1,9 @@
 # noqa: D100
 
 import logging
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import hail as hl
-import pyspark.sql
 
 import gnomad.resources.grch37 as grch37_resources
 import gnomad.resources.grch38 as grch38_resources
@@ -18,6 +17,7 @@ from gnomad.utils.filtering import filter_to_autosomes, filter_to_clinvar_pathog
 from gnomad.utils.reference_genome import get_reference_genome
 from gnomad.variant_qc.evaluation import compute_ranked_bin
 from gnomad.variant_qc.random_forest import (
+    apply_rf_model,
     get_features_importance,
     test_model,
     train_rf,
@@ -429,7 +429,12 @@ def train_rf_model(
     num_trees: int = 500,
     max_depth: int = 5,
     test_expr: hl.expr.BooleanExpression = False,
-) -> Tuple[hl.Table, pyspark.ml.PipelineModel]:
+    train_rf_fn: Callable[..., Any] = train_rf,
+    apply_rf_model_fn: Callable[..., hl.Table] = apply_rf_model,
+    get_features_importance_fn: Callable[
+        [Any], Dict[str, float]
+    ] = get_features_importance,
+) -> Tuple[hl.Table, Any]:
     """
     Perform random forest (RF) training using a Table annotated with features and training data.
 
@@ -438,6 +443,11 @@ def train_rf_model(
         This function uses `train_rf` and extends it by:
             - Adding an option to apply the resulting model to test variants which are withheld from training.
             - Uses a false positive (FP) to true positive (TP) ratio to determine what variants to use for RF training.
+
+    By default the model is trained, tested and its feature importances read with
+    Spark ML. To train it some other way, e.g. with scikit-learn on a Hail backend
+    without Spark, pass the three functions ``train_rf_fn``, ``apply_rf_model_fn`` and
+    ``get_features_importance_fn``.
 
     The returned Table includes the following annotations:
         - rf_train: indicates if the variant was used for training of the RF model.
@@ -455,7 +465,17 @@ def train_rf_model(
     :param num_trees: Number of trees in the RF model.
     :param max_depth: Maxmimum tree depth in the RF model.
     :param test_expr: An expression specifying variants to hold out for testing and use for evaluation only.
-    :return: Table with TP and FP training sets used in the RF training and the resulting RF model.
+    :param train_rf_fn: Function that trains the model. It is called as
+        ``train_rf_fn(ht, features=rf_features, label="rf_label", num_trees=num_trees,
+        max_depth=max_depth)`` on the variants used for training, and returns the
+        model. Default is ``train_rf``.
+    :param apply_rf_model_fn: Function that runs the model on the test variants, passed
+        to ``test_model``. Default is ``apply_rf_model``.
+    :param get_features_importance_fn: Function that takes the model and returns a
+        dict of each feature's importance. Default is ``get_features_importance``.
+    :return: Table with TP and FP training sets used in the RF training and the
+        resulting RF model (whatever ``train_rf_fn`` returns; a Spark
+        ``PipelineModel`` by default).
     """
     ht = ht.annotate(_tp=tp_expr, _fp=fp_expr, rf_test=test_expr)
 
@@ -477,7 +497,7 @@ def train_rf_model(
         max_depth,
     )
 
-    rf_model = train_rf(
+    rf_model = train_rf_fn(
         ht.filter(ht.rf_train),
         features=rf_features,
         label="rf_label",
@@ -490,10 +510,14 @@ def train_rf_model(
         logger.info("Testing model on specified variants or intervals...")
         test_ht = ht.filter(hl.is_defined(ht.rf_label) & ht.rf_test)
         test_results = test_model(
-            test_ht, rf_model, features=rf_features, label="rf_label"
+            test_ht,
+            rf_model,
+            features=rf_features,
+            label="rf_label",
+            apply_rf_model_fn=apply_rf_model_fn,
         )
 
-    features_importance = get_features_importance(rf_model)
+    features_importance = get_features_importance_fn(rf_model)
     ht = ht.select_globals(
         features_importance=features_importance,
         features=rf_features,

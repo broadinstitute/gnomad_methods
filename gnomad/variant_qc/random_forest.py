@@ -4,7 +4,7 @@ import json
 import logging
 import pprint
 from pprint import pformat
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import hail as hl
 import hailtop.fs as hfs
@@ -286,10 +286,11 @@ def get_labels(rf_pipeline: pyspark.ml.PipelineModel) -> List[str]:
 
 def test_model(
     ht: hl.Table,
-    rf_model: pyspark.ml.PipelineModel,
+    rf_model: Any,
     features: List[str],
     label: str,
     prediction_col_name: str = "rf_prediction",
+    apply_rf_model_fn: Optional[Callable[..., hl.Table]] = None,
 ) -> List[hl.tstruct]:
     """
     A wrapper to test a model on a set of examples with known labels.
@@ -299,13 +300,22 @@ def test_model(
     3) Returns confusion matrix as a list of struct
 
     :param ht: Input table
-    :param rf_model: RF Model
+    :param rf_model: RF Model, of the type ``apply_rf_model_fn`` takes
     :param features: Columns containing features that were used in the model
     :param label: Column containing label to be predicted
     :param prediction_col_name: Where to store the prediction
+    :param apply_rf_model_fn: Function to run the model on the data. It is called as
+        ``apply_rf_model_fn(ht, rf_model, features, label,
+        prediction_col_name=prediction_col_name)`` and must return ``ht`` with the
+        prediction in ``prediction_col_name``. Use it to test a model that wasn't
+        trained with Spark, e.g. a scikit-learn one. Default is None, which uses
+        ``apply_rf_model``.
     :return: A list containing structs with {label, prediction, n}
     """
-    ht = apply_rf_model(
+    if apply_rf_model_fn is None:
+        apply_rf_model_fn = apply_rf_model
+
+    ht = apply_rf_model_fn(
         ht.filter(hl.is_defined(ht[label])),
         rf_model,
         features,

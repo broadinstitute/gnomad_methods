@@ -362,3 +362,11 @@ class TestGenerateSibStats:
             for r in ht.collect()
         ]
         assert res == [(1, 2, 2), (0, 1, 0)]
+
+    def test_sharing_carriers_off_by_default(self) -> None:
+        """Test that the wrapper only adds ``n_sib_sharing_carriers`` when requested."""
+        ht = generate_sib_stats(
+            _mt(["A", "B"], {"A": 1, "B": 1}), _sib_ht([("A", "B")])
+        )
+        assert "n_sib_sharing_carriers_raw" not in ht.row
+        assert "n_sib_sharing_carriers_adj" not in ht.row

@@ -1232,10 +1232,10 @@ def generate_sib_stats_expr(
     :param j_col: Column containing the 2nd sample of the pair in the relationship table
     :param strata: Dict with additional strata to use when computing shared sibling variant counts
     :param is_female: An optional column in mt giving the sample sex. If not given, counts are only computed for autosomes.
-    :param count_sharing_carriers: Whether to add ``n_sib_sharing_carriers_{stratum}``,
-        the number of carriers with at least one carrier sibling. It equals the
-        site AC only if every carrier is het and has a carrier sibling. Default is
-        False.
+    :param count_sharing_carriers: Whether to add ``n_sib_sharing_carriers_{stratum}``:
+        the number of samples who carry the variant and have a sibling who also
+        carries it. This equals the site AC only when every carrier is het and
+        shares the variant with a sibling. Default is False.
     :return: Struct expression with ``n_sib_shared_variants_{stratum}`` and
         ``ac_sibs_{stratum}`` for each key in `strata`, plus
         ``n_sib_sharing_carriers_{stratum}`` if `count_sharing_carriers` is set.
@@ -1320,7 +1320,8 @@ def generate_sib_stats_expr(
         def _n_sharing_carriers(
             expr: hl.expr.BooleanExpression,
         ) -> hl.expr.Int32Expression:
-            # Carriers in each pair; a pair with two carriers shares the variant.
+            # For each sibling pair, list the siblings who carry the variant. A pair
+            # shares the variant when both siblings carry it.
             pair_carriers = hl.agg.filter(
                 expr & in_pair & is_carrier,
                 hl.agg.explode(
@@ -1328,7 +1329,7 @@ def generate_sib_stats_expr(
                 ),
             ).values()
             sharing_pairs = pair_carriers.filter(lambda c: hl.len(c) == 2)
-            # A carrier in several sharing pairs is counted once.
+            # Count each sample once, even if it shares with several siblings.
             return hl.len(hl.set(hl.flatten(sharing_pairs)))
 
         sib_stats = sib_stats.annotate(

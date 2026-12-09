@@ -6,6 +6,7 @@ import hail as hl
 import pytest
 
 from gnomad.sample_qc.relatedness import SIBLINGS, generate_sib_stats_expr
+from gnomad.variant_qc.pipeline import generate_sib_stats
 
 
 def _sib_ht(pairs: List[Tuple[str, str]]) -> hl.Table:
@@ -223,6 +224,15 @@ class TestGenerateSibStatsExpr:
                 3,
                 3,
             ),
+            # Hom-ref siblings C and D are not carriers.
+            (
+                ["A", "B", "C", "D"],
+                [("A", "B"), ("C", "D")],
+                {"A": 1, "B": 1, "C": 0, "D": 0},
+                [],
+                2,
+                2,
+            ),
             # Carrier G in no pair does not count.
             (["A", "B", "G"], [("A", "B")], {"A": 1, "B": 1, "G": 1}, [], 2, 2),
             # Hom-alt carrier counts once, so the count is below AC (3).
@@ -331,3 +341,24 @@ class TestGenerateSibStatsExpr:
             assert sharing <= ac_sibs
         assert res.n_sib_shared_variants_adj <= res.n_sib_shared_variants_raw
         assert res.ac_sibs_adj <= res.ac_sibs_raw
+
+
+class TestGenerateSibStats:
+    """Test suite for the `generate_sib_stats` wrapper."""
+
+    def test_sharing_carriers_per_row(self) -> None:
+        """Test that the wrapper passes ``count_sharing_carriers`` and counts each row."""
+        mt1 = _mt(["A", "B"], {"A": 1, "B": 1})
+        mt2 = _mt(["A", "B"], {"A": 1})
+        mt2 = mt2.key_rows_by(
+            locus=hl.locus("chr1", 2000, reference_genome="GRCh38"),
+            alleles=mt2.alleles,
+        )
+        ht = generate_sib_stats(
+            mt1.union_rows(mt2), _sib_ht([("A", "B")]), count_sharing_carriers=True
+        )
+        res = [
+            (r.n_sib_shared_variants_raw, r.ac_sibs_raw, r.n_sib_sharing_carriers_raw)
+            for r in ht.collect()
+        ]
+        assert res == [(1, 2, 2), (0, 1, 0)]

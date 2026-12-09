@@ -304,7 +304,7 @@ class TestGenerateSibStatsExpr:
             ),
         ],
     )
-    def test_invariants(
+    def test_counts_are_consistent(
         self,
         samples: List[str],
         pairs: List[Tuple[str, str]],
@@ -312,13 +312,20 @@ class TestGenerateSibStatsExpr:
         fail_adj: List[str],
     ) -> None:
         """
-        Test the invariants that sibling singleton labels rely on.
+        Test rules the counts always follow, which sibling singleton labels rely on.
 
-        At a site with two alt alleles (AC == 2), at most one pair can share the
-        variant, and a shared variant means both alleles are in siblings. One
-        sibling alt allele can never be shared, and adj counts never exceed raw.
-        At AC == 2, one shared allele means both carriers share with a sibling,
-        and sharing carriers never outnumber sibling alt alleles.
+        At a site with two alt alleles (AC == 2):
+
+            - At most one sibling pair can share the variant.
+            - If a pair shares it, both alleles are in siblings, and both carriers
+              count as sharing with a sibling.
+
+        At any site:
+
+            - A single sibling alt allele can never be shared.
+            - The number of carriers sharing with a sibling is at most the number of
+              sibling alt alleles.
+            - Adj counts are never larger than raw counts.
         """
         res = _stats(
             _mt(samples, gts, fail_adj), _sib_ht(pairs), count_sharing_carriers=True

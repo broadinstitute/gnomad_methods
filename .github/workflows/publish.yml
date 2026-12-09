@@ -4,13 +4,22 @@ on:
   push:
     tags:
       - v[0-9]+.[0-9]+.[0-9]+
+permissions:
+  contents: read
 jobs:
   publish-release:
     name: Publish release
     runs-on: ubuntu-latest
+    # Protected environment; PyPI's Trusted Publisher is bound to it.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/gnomad
+    permissions:
+      contents: write # Create the GitHub Release.
+      id-token: write # PyPI Trusted Publishing (OIDC).
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
       - name: Validate version
         run: |
           package_version=$(grep 'version' setup.py | sed -E 's|.*([0-9]+\.[0-9]+\.[0-9]+).*|\1|')
@@ -20,17 +29,17 @@ jobs:
             exit 1
           fi
       - name: Setup Python 3.11
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
         with:
           python-version: 3.11
       # Same Java pin as the test job in ci.yml; see the comment there.
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 17
       - name: Use pip cache
-        uses: actions/cache@v3
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: ~/.cache/pip
           key: pip-${{ hashFiles('**/requirements*.txt') }}
@@ -42,7 +51,10 @@ jobs:
           pip install wheel
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
-          curl -sSL https://broad.io/install-gcs-connector | python3 - --auth-type UNAUTHENTICATED
+          # Pinned, checksum-verified copy of the script broad.io/install-gcs-connector serves.
+          curl -sSfL -o "$RUNNER_TEMP/install_gcs_connector.py" https://raw.githubusercontent.com/broadinstitute/install-gcs-connector/88d450d72213b68ebe9b6b544ff6fb4f12b0ff20/install_gcs_connector.py
+          echo "20593962e93122fa12cf4c3f1a413acd2b18c659642a9c4d9b93cd1a12789e76  $RUNNER_TEMP/install_gcs_connector.py" | sha256sum -c -
+          python3 "$RUNNER_TEMP/install_gcs_connector.py" --auth-type UNAUTHENTICATED
       - name: Run Pylint
         run: ./lint
       - name: Run tests
@@ -50,12 +62,9 @@ jobs:
       - name: Create distributions
         run: python setup.py sdist bdist_wheel
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
       - name: Create GitHub Release
-        uses: actions/github-script@v5
+        uses: actions/github-script@211cb3fefb35a799baa5156f9321bb774fe56294 # v5.2.0
         with:
           script: |
             // Get repository and tag from workflow context

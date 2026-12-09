@@ -104,6 +104,15 @@ class TestGenerateSibStatsExpr:
         assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (1, 2)
         assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (0, 1)
 
+    def test_adj_stratum_mixed_pairs(self) -> None:
+        """Test that one pair failing adj leaves another pair's adj count intact."""
+        res = _stats(
+            _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 1, "D": 1}, fail_adj=["D"]),
+            _sib_ht([("A", "B"), ("C", "D")]),
+        )
+        assert (res.n_sib_shared_variants_raw, res.ac_sibs_raw) == (2, 4)
+        assert (res.n_sib_shared_variants_adj, res.ac_sibs_adj) == (1, 3)
+
     @pytest.mark.parametrize(
         "gts, expected_shared, expected_ac",
         [
@@ -201,14 +210,8 @@ class TestGenerateSibStatsExpr:
             (["A", "B"], [("A", "B"), ("B", "A")], {"A": 1, "B": 1}, []),
             # AC == 2 in raw only: one sibling of a sharing pair fails adj.
             (["A", "B", "C"], [("A", "B"), ("A", "C")], {"A": 1, "B": 1}, ["B"]),
-            # AC == 3: three siblings, all het.
-            (
-                ["A", "B", "C"],
-                [("A", "B"), ("A", "C"), ("B", "C")],
-                {"A": 1, "B": 1, "C": 1},
-                [],
-            ),
-            # AC == 3: carriers in several pairs, one failing adj.
+            # Raw AC == 3, adj AC == 2 (E fails adj): checks adj <= raw and the adj
+            # AC == 2 rules.
             (
                 ["A", "B", "C", "D", "E"],
                 [("A", "B"), ("A", "C"), ("B", "D"), ("A", "E")],

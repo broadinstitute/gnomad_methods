@@ -10,3 +10,10 @@ pre-commit
 pydocstyle==6.3.0 # This should be kept in sync with the version in .pre-commit-config.yaml
 pylint>=2.13.5
 pytest
+statsmodels # Test-only: tests/utils/test_regional_mutation_rate.py checks fits against it
+# Not used directly. statsmodels shares these with Hail's dependency tree, and
+# requirements-dev.txt is installed after requirements.txt, so its pins must stay
+# inside what Hail (pandas), botocore (python-dateutil) and deprecated (wrapt) accept.
+pandas<3
+python-dateutil<3
+wrapt<2

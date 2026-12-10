@@ -18,10 +18,7 @@
       "Bash(grep:*)",
       "Bash(wc:*)",
       "Bash(head:*)",
-      "Bash(tail:*)",
-      "Bash(python -m pytest:*)",
-      "Bash(pytest:*)",
-      "Bash(./docs/build.sh)"
+      "Bash(tail:*)"
     ]
   },
   "hooks": {

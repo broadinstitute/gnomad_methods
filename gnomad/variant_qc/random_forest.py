@@ -4,7 +4,7 @@ import json
 import logging
 import pprint
 from pprint import pformat
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import hail as hl
 import hailtop.fs as hfs
@@ -286,10 +286,11 @@ def get_labels(rf_pipeline: pyspark.ml.PipelineModel) -> List[str]:
 
 def test_model(
     ht: hl.Table,
-    rf_model: pyspark.ml.PipelineModel,
+    rf_model: Any,
     features: List[str],
     label: str,
     prediction_col_name: str = "rf_prediction",
+    apply_rf_model_fn: Optional[Callable[..., hl.Table]] = None,
 ) -> List[hl.tstruct]:
     """
     A wrapper to test a model on a set of examples with known labels.
@@ -299,13 +300,22 @@ def test_model(
     3) Returns confusion matrix as a list of struct
 
     :param ht: Input table
-    :param rf_model: RF Model
+    :param rf_model: RF Model, of the type ``apply_rf_model_fn`` takes
     :param features: Columns containing features that were used in the model
     :param label: Column containing label to be predicted
     :param prediction_col_name: Where to store the prediction
+    :param apply_rf_model_fn: Function to run the model on the data. It is called as
+        ``apply_rf_model_fn(ht, rf_model, features, label,
+        prediction_col_name=prediction_col_name)`` and must return ``ht`` with the
+        prediction in ``prediction_col_name``. Use it to test a model that wasn't
+        trained with Spark, e.g. a scikit-learn one. Default is None, which uses
+        ``apply_rf_model``.
     :return: A list containing structs with {label, prediction, n}
     """
-    ht = apply_rf_model(
+    if apply_rf_model_fn is None:
+        apply_rf_model_fn = apply_rf_model
+
+    ht = apply_rf_model_fn(
         ht.filter(hl.is_defined(ht[label])),
         rf_model,
         features,
@@ -436,6 +446,7 @@ def train_rf(
     label: str,
     num_trees: int = 500,
     max_depth: int = 5,
+    seed: Optional[int] = None,
 ) -> pyspark.ml.PipelineModel:
     """
     Train a Random Forest (RF) pipeline model.
@@ -445,6 +456,10 @@ def train_rf(
     :param label: Column containing the label to predict
     :param num_trees: Number of trees to use
     :param max_depth: Maximum tree depth
+    :param seed: Seed for the forest, which picks the bootstrap sample and the
+        features considered at each split. Default is None, which keeps pyspark's
+        default seed, a hash of the class name that differs between Python processes
+        unless ``PYTHONHASHSEED`` is set.
     :return: Random Forest pipeline model
     """
     logger.info(
@@ -493,6 +508,10 @@ def train_rf(
         maxDepth=max_depth,
         numTrees=num_trees,
     )
+    # Passing seed=None to the constructor would store None instead of keeping the
+    # default, so set the seed only when one is given.
+    if seed is not None:
+        rf.setSeed(seed)
 
     label_converter = IndexToString(
         inputCol="prediction", outputCol="predictedLabel", labels=labels

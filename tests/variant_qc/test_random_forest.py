@@ -3,6 +3,9 @@
 from typing import Any, Dict, List
 
 import hail as hl
+import py4j.java_gateway
+import py4j.protocol
+import pytest
 
 # Imported as a module: a bare ``test_model`` here would be collected by pytest.
 import gnomad.variant_qc.random_forest as random_forest
@@ -55,3 +58,45 @@ class TestTestModel:
         ]
         counts = {(r.label, r.pred): r.n for r in results}
         assert counts == {("TP", "TP"): 4, ("TP", "FP"): 2, ("FP", "FP"): 3}
+
+
+class TestTrainRf:
+    """Test the train_rf function."""
+
+    def test_seed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Test that the seed reaches the forest and decides which trees it grows."""
+        # Building the Python model after fitting, pyspark 4.1 tries to pickle the
+        # forest's trees and expects to catch the Py4JJavaError when that fails.
+        # Hail's py4j hook turns that error into a FatalError, so use py4j's own
+        # handler for this test.
+        monkeypatch.setattr(
+            py4j.java_gateway, "get_return_value", py4j.protocol.get_return_value
+        )
+        ht = hl.utils.range_table(200, n_partitions=2)
+        tp = ht.idx % 2 == 0
+        # TP and FP overlap on f0 and f1, so no single split separates them.
+        ht = ht.annotate(
+            f0=hl.float64(ht.idx * 7 % 11 + hl.if_else(tp, 3, 0)),
+            f1=hl.float64(ht.idx * 5 % 13 + hl.if_else(tp, 4, 0)),
+            f2=hl.float64(ht.idx * 3 % 17),
+            f3=hl.float64(ht.idx % 19),
+            label=hl.if_else(tp, "TP", "FP"),
+        )
+
+        forests = [
+            random_forest.train_rf(
+                ht,
+                ["f0", "f1", "f2", "f3"],
+                "label",
+                num_trees=5,
+                max_depth=3,
+                seed=seed,
+            ).stages[-2]
+            for seed in (0, 0, 1)
+        ]
+
+        assert [f.getSeed() for f in forests] == [0, 0, 1]
+        # The first line of toDebugString has the model's uid, which differs per fit.
+        trees = [f.toDebugString.split("\n", 1)[1] for f in forests]
+        assert trees[0] == trees[1]
+        assert trees[0] != trees[2]

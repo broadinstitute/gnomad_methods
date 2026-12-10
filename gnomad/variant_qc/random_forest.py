@@ -446,6 +446,7 @@ def train_rf(
     label: str,
     num_trees: int = 500,
     max_depth: int = 5,
+    seed: Optional[int] = None,
 ) -> pyspark.ml.PipelineModel:
     """
     Train a Random Forest (RF) pipeline model.
@@ -455,6 +456,10 @@ def train_rf(
     :param label: Column containing the label to predict
     :param num_trees: Number of trees to use
     :param max_depth: Maximum tree depth
+    :param seed: Seed for the forest, which picks the bootstrap sample and the
+        features considered at each split. Default is None, which keeps pyspark's
+        default seed, a hash of the class name that differs between Python processes
+        unless ``PYTHONHASHSEED`` is set.
     :return: Random Forest pipeline model
     """
     logger.info(
@@ -503,6 +508,10 @@ def train_rf(
         maxDepth=max_depth,
         numTrees=num_trees,
     )
+    # Passing seed=None to the constructor would store None instead of keeping the
+    # default, so set the seed only when one is given.
+    if seed is not None:
+        rf.setSeed(seed)
 
     label_converter = IndexToString(
         inputCol="prediction", outputCol="predictedLabel", labels=labels

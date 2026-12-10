@@ -14,6 +14,10 @@ class SlackClient:
     """
     Slack API client.
 
+    Address users by Slack member ID (e.g. '@U0123456789') where possible. Display
+    names are self-chosen and can change, so a name may reach someone other than
+    intended; a name shared by several users raises an error.
+
     :param token: Slack API token
     """
 
@@ -80,9 +84,7 @@ class SlackClient:
         Send a file to Slack channel(s) and/or user(s).
 
         :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send message to.
-            Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
-            and can change, so a name may reach someone other than intended; a name
-            shared by several users raises an error.
+            Member IDs are preferred over display names; see ``SlackClient``.
         :param file: Path of file to upload
         :param content: File content to upload
         :param filename: Filename of file
@@ -129,9 +131,7 @@ class SlackClient:
         Send a message to Slack channel(s) and/or user(s).
 
         :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send message to.
-            Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
-            and can change, so a name may reach someone other than intended; a name
-            shared by several users raises an error.
+            Member IDs are preferred over display names; see ``SlackClient``.
         :param message: Message content (long messages will be converted to snippets)
         :param icon_emoji: Emoji to use as icon for message
         """
@@ -177,9 +177,7 @@ def slack_notifications(token: str, to: typing.Union[str, typing.Iterable[str]])
 
     :param token: Slack API token
     :param to: Channel(s) (prefixed with '#') and/or user(s) (prefixed with '@') to send notification to.
-        Prefer Slack member IDs (e.g. '@U0123456789'). Display names are self-chosen
-        and can change, so a name may reach someone other than intended; a name
-        shared by several users raises an error.
+        Member IDs are preferred over display names; see ``SlackClient``.
     """
     process = os.path.basename(sys.argv[0])
     try:

@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Tuple
 import hail as hl
 import pytest
 
-from gnomad.sample_qc.relatedness import SIBLINGS, generate_sib_stats_expr
+from gnomad.sample_qc.relatedness import PARENT_CHILD, SIBLINGS, generate_sib_stats_expr
 from gnomad.variant_qc.pipeline import generate_sib_stats
 
 
@@ -378,3 +378,43 @@ class TestGenerateSibStats:
         )
         assert "n_sib_sharing_carriers_raw" not in ht.row
         assert "n_sib_sharing_carriers_adj" not in ht.row
+
+    def test_non_sibling_pairs_and_adj(self) -> None:
+        """Test that the wrapper counts only sibling pairs, in raw and adj."""
+        relatedness_ht = hl.Table.parallelize(
+            [
+                {
+                    "i": hl.Struct(s="A"),
+                    "j": hl.Struct(s="B"),
+                    "relationship": SIBLINGS,
+                },
+                {
+                    "i": hl.Struct(s="A"),
+                    "j": hl.Struct(s="C"),
+                    "relationship": PARENT_CHILD,
+                },
+                {
+                    "i": hl.Struct(s="C"),
+                    "j": hl.Struct(s="D"),
+                    "relationship": PARENT_CHILD,
+                },
+            ],
+            hl.tstruct(
+                i=hl.tstruct(s=hl.tstr), j=hl.tstruct(s=hl.tstr), relationship=hl.tstr
+            ),
+            key=["i", "j"],
+        )
+        mt = _mt(["A", "B", "C", "D"], {"A": 1, "B": 1, "C": 1, "D": 1}, fail_adj=["B"])
+        res = generate_sib_stats(
+            mt, relatedness_ht, count_sharing_carriers=True
+        ).collect()[0]
+        assert (
+            res.n_sib_shared_variants_raw,
+            res.ac_sibs_raw,
+            res.n_sib_sharing_carriers_raw,
+        ) == (1, 2, 2)
+        assert (
+            res.n_sib_shared_variants_adj,
+            res.ac_sibs_adj,
+            res.n_sib_sharing_carriers_adj,
+        ) == (0, 1, 0)

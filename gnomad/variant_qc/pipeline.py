@@ -392,7 +392,7 @@ def generate_sib_stats(
     :param bi_allelic_only: If set, only bi-allelic sites are used for the computation
     :param count_sharing_carriers: Whether to add ``n_sib_sharing_carriers_{stratum}``.
         See `generate_sib_stats_expr`. Default is False.
-    :return: A Table with the sibling shared variant counts
+    :return: A Table with the sibling shared variant counts.
     """
     if autosomes_only:
         mt = filter_to_autosomes(mt)

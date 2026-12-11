@@ -1,11 +1,16 @@
 """Test suite for sibling sharing statistics."""
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import hail as hl
 import pytest
 
-from gnomad.sample_qc.relatedness import PARENT_CHILD, SIBLINGS, generate_sib_stats_expr
+from gnomad.sample_qc.relatedness import (
+    PARENT_CHILD,
+    SIBLINGS,
+    filter_to_consistent_sibling_pairs,
+    generate_sib_stats_expr,
+)
 from gnomad.variant_qc.pipeline import generate_sib_stats
 
 
@@ -418,3 +423,42 @@ class TestGenerateSibStats:
             res.ac_sibs_adj,
             res.n_sib_sharing_carriers_adj,
         ) == (0, 1, 0)
+
+
+class TestFilterToConsistentSiblingPairs:
+    """Test suite for `filter_to_consistent_sibling_pairs`."""
+
+    @pytest.mark.parametrize(
+        "pairs, expected",
+        [
+            # A single pair: neither sample has other siblings.
+            ([("A", "B")], {("A", "B")}),
+            # Three siblings all paired with each other.
+            (
+                [("A", "B"), ("A", "C"), ("B", "C")],
+                {("A", "B"), ("A", "C"), ("B", "C")},
+            ),
+            # The same pair listed both ways is still consistent.
+            ([("A", "B"), ("B", "A")], {("A", "B"), ("B", "A")}),
+            # A-B and B-C without A-C: A lacks C and C lacks A, so both pairs go.
+            ([("A", "B"), ("B", "C")], set()),
+            # The bad A-B-C chain is dropped and the unrelated D-E pair is kept.
+            ([("A", "B"), ("B", "C"), ("D", "E")], {("D", "E")}),
+            # A and T are duplicates/twins (no sibling row between them) with
+            # sibling C: C has T as another sibling but A doesn't, so both go.
+            ([("A", "C"), ("T", "C")], set()),
+        ],
+    )
+    def test_filter(
+        self, pairs: List[Tuple[str, str]], expected: Set[Tuple[str, str]]
+    ) -> None:
+        """Test that only pairs whose samples have the same other siblings are kept."""
+        res = filter_to_consistent_sibling_pairs(_sib_ht(pairs)).collect()
+        assert {(r.i.s, r.j.s) for r in res} == expected
+
+    def test_custom_columns(self) -> None:
+        """Test that `i_col` and `j_col` pick the sample columns."""
+        ht = _sib_ht([("A", "B"), ("B", "C"), ("D", "E")])
+        ht = ht.rename({"i": "x", "j": "y"})
+        res = filter_to_consistent_sibling_pairs(ht, i_col="x", j_col="y").collect()
+        assert {(r.x.s, r.y.s) for r in res} == {("D", "E")}

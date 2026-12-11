@@ -1204,6 +1204,38 @@ def generate_trio_stats_expr(
     return trio_stats
 
 
+def filter_to_consistent_sibling_pairs(
+    sib_ht: hl.Table, i_col: str = "i", j_col: str = "j"
+) -> hl.Table:
+    """
+    Keep sibling pairs whose two samples have the same other siblings.
+
+    Full siblings share both parents, so in a real family every sibling is paired
+    with every other. A pair A-B is dropped if A has a sibling B lacks, or B has one
+    A lacks, since that pattern points to unreliable sibling calls.
+
+    .. note::
+
+        This also drops the sibling pairs of a duplicate/twin pair that has another
+        sibling: the duplicate/twin row is not a sibling pair, and twins can't be
+        told apart from duplicates.
+
+    :param sib_ht: Table of sibling pairs with sample IDs in ``{i_col}.s`` and
+        ``{j_col}.s``.
+    :param i_col: Column containing the 1st sample of each pair. Default is "i".
+    :param j_col: Column containing the 2nd sample of each pair. Default is "j".
+    :return: `sib_ht` filtered to pairs whose samples have the same other siblings.
+    """
+    pairs = sib_ht.key_by()
+    i_s = pairs[i_col].s
+    j_s = pairs[j_col].s
+    edges = pairs.select(s=i_s, sib=j_s).union(pairs.select(s=j_s, sib=i_s))
+    sib_sets = edges.group_by("s").aggregate(sibs=hl.agg.collect_as_set(edges.sib))
+    i_sibs = sib_sets[sib_ht[i_col].s].sibs.remove(sib_ht[j_col].s)
+    j_sibs = sib_sets[sib_ht[j_col].s].sibs.remove(sib_ht[i_col].s)
+    return sib_ht.filter(i_sibs == j_sibs)
+
+
 def generate_sib_stats_expr(
     mt: hl.MatrixTable,
     sib_ht: hl.Table,
@@ -1227,7 +1259,7 @@ def generate_sib_stats_expr(
         out of all counts.
 
         Every pair in `sib_ht` is treated as a full-sibling pair. Remove unreliable
-        pairs first, for example siblings whose other siblings don't match.
+        pairs first, for example with `filter_to_consistent_sibling_pairs`.
 
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)

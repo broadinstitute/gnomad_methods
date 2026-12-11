@@ -1,7 +1,7 @@
 """Tests for the constraint utility module."""
 
 import math
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import hail as hl
 import numpy as np
@@ -1617,6 +1617,129 @@ class TestBuildModels:
         assert _coverage_model(self.AUTOSOME_ROWS) == pytest.approx(
             _coverage_model(self.AUTOSOME_ROWS + chrx_rows)
         )
+
+    EXPONENTIAL_MODELS = {
+        "autosome_or_par": [(0.0332, 0.9632, 0.346e8), (0.08, 0.9, 0.2e8)],
+        "chrx_nonpar": [(0.0767, 0.9233, 0.211e8), (0.1, 0.85, 0.1e8)],
+    }
+    """Exponential plateau model ``(c, c0, k)`` of each region and frequency entry."""
+
+    @classmethod
+    def _exponential_ht(cls) -> hl.Table:
+        """
+        Build a build_models input Table whose counts follow ``EXPONENTIAL_MODELS``.
+
+        Each region has 20 high coverage points, the methylation levels of one
+        substitution, each with its own mutation rate, and a low coverage point with
+        nothing observed, which the plateau models must leave out.
+        """
+        rows = []
+        for region, models in cls.EXPONENTIAL_MODELS.items():
+            for level, mu in enumerate(np.geomspace(0.1e-8, 14e-8, 20)):
+                observed = [
+                    round(1e6 * (1 - c - c0 * math.exp(-k * mu))) for c, c0, k in models
+                ]
+                rows.append((level, float(mu), region, 40, observed))
+            rows.append((0, 0.1e-8, region, 10, [0, 0]))
+
+        return hl.Table.parallelize(
+            [
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": level,
+                    "mu_snp": mu,
+                    "cpg": False,
+                    "genomic_region": region,
+                    "cov": cov,
+                    "observed_variants": observed,
+                    "possible_variants": 1_000_000,
+                }
+                for level, mu, region, cov, observed in rows
+            ],
+            hl.tstruct(
+                context=hl.tstr,
+                ref=hl.tstr,
+                alt=hl.tstr,
+                methylation_level=hl.tint32,
+                mu_snp=hl.tfloat64,
+                cpg=hl.tbool,
+                genomic_region=hl.tstr,
+                cov=hl.tint32,
+                observed_variants=hl.tarray(hl.tint64),
+                possible_variants=hl.tint64,
+            ),
+        )
+
+    def test_exponential_plateau_models(self) -> None:
+        """
+        Test the exponential plateau model of each model group and frequency entry.
+
+        The model groups are the regions without ``cpg``, as for one model of CpG and
+        non-CpG sites, and each region and entry has its own parameters, so a model
+        fit to the wrong points fails.
+        """
+        ht = self._exponential_ht()
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        assert plateau_models.dtype == hl.tdict(
+            hl.tstruct(genomic_region=hl.tstr),
+            hl.tarray(hl.tstruct(c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64)),
+        )
+        models = hl.eval(plateau_models)
+        assert {group.genomic_region for group in models} == set(
+            self.EXPONENTIAL_MODELS
+        )
+        for group, group_models in models.items():
+            expected = self.EXPONENTIAL_MODELS[group.genomic_region]
+            assert len(group_models) == len(expected)
+            for model, (c, c0, k) in zip(group_models, expected):
+                assert [model.c, model.c0, model.k] == pytest.approx(
+                    [c, c0, k], rel=1e-3
+                )
+
+    def test_exponential_coverage_model_matches_linear(self) -> None:
+        """
+        Test that the coverage model doesn't depend on the plateau model form.
+
+        With single counts, each exponential plateau model is a struct, not an array.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        coverage_model, _ = build_models(ht, ht.cov)
+        exponential_coverage_model, plateau_models = build_models(
+            ht, ht.cov, plateau_model_form="exponential"
+        )
+
+        assert hl.eval(exponential_coverage_model) == pytest.approx(
+            hl.eval(coverage_model)
+        )
+        assert plateau_models.dtype.value_type == hl.tstruct(
+            c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"plateau_model_form": "quadratic"},
+            {"plateau_model_form": "exponential", "weighted": True},
+        ],
+    )
+    def test_invalid_plateau_model_form(self, kwargs: Dict[str, Any]) -> None:
+        """Test that an unknown form, or weights with the exponential form, raise."""
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError):
+            build_models(ht, ht.cov, **kwargs)
 
 
 class TestFitExponentialPlateauModel:

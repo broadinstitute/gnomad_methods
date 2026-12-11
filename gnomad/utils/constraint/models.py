@@ -1,14 +1,14 @@
 """Functions to build and apply the plateau and coverage models."""
 
 import logging
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
 import scipy.optimize
 import scipy.special
 
-from gnomad.utils.constraint.constants import COVERAGE_CUTOFF
+from gnomad.utils.constraint.constants import COVERAGE_CUTOFF, PLATEAU_MODEL_FORMS
 from gnomad.utils.constraint.context import annotate_mutation_type
 from gnomad.utils.constraint.counts import _build_sum_agg_struct
 
@@ -30,6 +30,11 @@ don't depend on the units of the mutation rate. ``k * mean_mu`` spans 0.1 to 10,
 cohorts from small downsamplings to the full dataset. Six starting points follow the
 analysis that proposed the model, which didn't publish its own.
 """
+
+_EXPONENTIAL_PLATEAU_MODEL_TYPE = hl.tstruct(
+    c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
+)
+"""Type of an exponential plateau model, ``1 - c - c0 * exp(-k * mu)``."""
 
 
 def calibration_model_group_expr(
@@ -120,16 +125,18 @@ def build_models(
     skip_coverage_model: bool = False,
     log10_coverage: bool = True,
     additional_grouping: Tuple[str, ...] = (),
+    plateau_model_form: str = "linear",
 ) -> Tuple[Optional[hl.expr.ArrayNumericExpression], hl.expr.DictExpression]:
     """
     Build coverage and plateau models.
 
-    This function builds models (plateau_models) using linear regression to calibrate
-    mutation rate estimates against the proportion observed of each substitution,
-    context, and methylation level in `ht`.
+    This function builds models (plateau_models) to calibrate mutation rate estimates
+    against the proportion observed of each substitution, context, and methylation
+    level in `ht`, one per model group (``model_group`` of ``model_group_expr``) and
+    frequency entry.
 
-    Two plateau models are fit, one for CpG transitions, and one for the remainder of
-    sites (transversions and non CpG transitions).
+    With the default grouping, two plateau models are fit, one for CpG transitions,
+    and one for the remainder of sites (transversions and non CpG transitions).
 
     The plateau models only consider high coverage sites, or sites above a median
     coverage of `high_cov_definition` and median coverage below `upper_cov_cutoff`.
@@ -140,6 +147,14 @@ def build_models(
     The x and y of the plateau models:
         - x: `mu_snp` - mutation rate
         - y: proportion observed ('observed_variants' / 'possible_variants')
+
+    ``plateau_model_form`` sets the form of the plateau models:
+
+        - "linear": a linear regression of y on x, ``[intercept, slope]``.
+        - "exponential": ``1 - c - c0 * exp(-k * x)``, a struct of ``c``, ``c0``, and
+          ``k``, fit to the counts by binomial maximum likelihood on the driver. It
+          levels off at high mutation rates, where a line keeps rising, so one model
+          can fit CpG and non-CpG sites: leave ``cpg`` out of ``model_group`` for that.
 
     This function also builds models (coverage models) to calibrate the proportion of
     expected variation at low coverage sites (sites below `high_cov_definition`).
@@ -182,8 +197,10 @@ def build_models(
 
     :param ht: Input Table.
     :param coverage_expr: Expression that defines the coverage metric.
-    :param weighted: Whether to weight the plateau models (a linear regression
-        model) by 'possible_variants'. Default is False.
+    :param weighted: Whether to weight the linear plateau models by
+        'possible_variants'. The exponential fit already weighs each point by its
+        possible variants, so it can't be combined with "exponential". Default is
+        False.
     :param keys: Annotations used to group observed and possible variant counts.
         Default is ("context", "ref", "alt", "methylation_level").
     :param model_group_expr: Expression with ``high_or_low_coverage`` and
@@ -203,10 +220,25 @@ def build_models(
         the coverage model. Default is True.
     :param additional_grouping: Additional annotations to group by before
         counting the observed and possible variants. Default is ().
+    :param plateau_model_form: Form of the plateau models, one of
+        ``PLATEAU_MODEL_FORMS``: "linear" or "exponential". Default is "linear".
     :return: Tuple of (coverage model, plateau models). The coverage model is an
         ``[intercept, slope]`` ArrayNumericExpression, or None when
-        ``skip_coverage_model`` is True.
+        ``skip_coverage_model`` is True; it is the same for both plateau model forms.
+        The plateau models are a DictExpression of each model group's model, or an
+        array of them, one per frequency entry, when the counts are arrays.
     """
+    if plateau_model_form not in PLATEAU_MODEL_FORMS:
+        raise ValueError(
+            f"plateau_model_form must be one of {PLATEAU_MODEL_FORMS}, not"
+            f" {plateau_model_form!r}."
+        )
+    if weighted and plateau_model_form == "exponential":
+        raise ValueError(
+            "weighted applies only to the linear plateau models: the exponential fit"
+            " already weighs each point by its possible variants."
+        )
+
     if model_group_expr is None:
         # Define whether the variant should be included in the high or low coverage
         # model.
@@ -254,18 +286,28 @@ def build_models(
 
     # Build plateau models.
     is_high_expr = ht.build_model.high_or_low_coverage == "high"
-    agg_expr = {
-        "plateau": hl.agg.filter(
-            is_high_expr,
-            build_plateau_models(
-                ht.mu_snp,
-                ht.observed_variants,
-                ht.possible_variants,
-                model_group_expr=ht.build_model.model_group,
-                weighted=weighted,
+    if plateau_model_form == "linear":
+        plateau_agg_expr = build_plateau_models(
+            ht.mu_snp,
+            ht.observed_variants,
+            ht.possible_variants,
+            model_group_expr=ht.build_model.model_group,
+            weighted=weighted,
+        )
+    else:
+        # The exponential models are fit on the driver, so collect each model
+        # group's points.
+        plateau_agg_expr = hl.agg.group_by(
+            ht.build_model.model_group,
+            hl.agg.collect(
+                hl.struct(
+                    mu_snp=ht.mu_snp,
+                    observed_variants=ht.observed_variants,
+                    possible_variants=ht.possible_variants,
+                )
             ),
         )
-    }
+    agg_expr = {"plateau": hl.agg.filter(is_high_expr, plateau_agg_expr)}
 
     if not skip_coverage_model:
         # The coverage model is only built using the full dataset observed variants
@@ -303,6 +345,20 @@ def build_models(
         )
 
     models = ht.aggregate(hl.struct(**agg_expr), _localize=False)
+    plateau_models = models.plateau
+    if plateau_model_form == "exponential":
+        # Evaluate the aggregation once: fit the plateau models from its points, and
+        # build the coverage model from its value rather than aggregating again.
+        local_models = hl.eval(models)
+        plateau_models = _fit_exponential_plateau_models(
+            local_models.plateau,
+            models.dtype["plateau"].key_type,
+            array_counts=any(
+                isinstance(expr, hl.expr.ArrayExpression)
+                for expr in (ht.observed_variants, ht.possible_variants)
+            ),
+        )
+        models = hl.literal(local_models, dtype=models.dtype)
 
     # Build coverage model.
     coverage_model = None
@@ -324,7 +380,7 @@ def build_models(
             .beta
         )
 
-    return coverage_model, models.plateau
+    return coverage_model, plateau_models
 
 
 def build_plateau_models(
@@ -515,6 +571,58 @@ def _fit_exponential_plateau_model(
         "k": float(np.exp(best.x[2]) / mean_mu),
         "converged": bool(best.success),
     }
+
+
+def _fit_exponential_plateau_models(
+    points: Dict[hl.Struct, List[hl.Struct]],
+    model_group_type: hl.tstruct,
+    array_counts: bool,
+) -> hl.expr.DictExpression:
+    """
+    Fit the exponential plateau model of each model group and frequency entry.
+
+    :param points: Each model group's points, structs of ``mu_snp``,
+        ``observed_variants``, and ``possible_variants``. The counts are single counts
+        or, when ``array_counts`` is True, arrays with one per frequency entry (a
+        single count then serves every entry).
+    :param model_group_type: Type of the model groups.
+    :param array_counts: Whether ``observed_variants`` or ``possible_variants`` is an
+        array, so that each model group gets an array of models, one per frequency
+        entry.
+    :return: DictExpression of each model group's model, a struct of ``c``, ``c0``,
+        and ``k``, or an array of them when ``array_counts`` is True.
+    """
+    models = {}
+    for group, group_points in points.items():
+        mu = np.array([point.mu_snp for point in group_points], dtype=np.float64)
+        counts = []
+        for field in ("observed_variants", "possible_variants"):
+            values = np.array(
+                [point[field] for point in group_points], dtype=np.float64
+            )
+            # One column per frequency entry.
+            counts.append(values if values.ndim == 2 else values[:, np.newaxis])
+        observed, possible = np.broadcast_arrays(*counts)
+
+        group_models = []
+        for entry in range(observed.shape[1]):
+            fit = _fit_exponential_plateau_model(
+                mu, possible[:, entry], observed[:, entry]
+            )
+            if not fit["converged"]:
+                logger.warning(
+                    "The exponential plateau model of %s, frequency entry %d, didn't"
+                    " converge; the fit with the highest likelihood is kept.",
+                    group,
+                    entry,
+                )
+            group_models.append(hl.Struct(c=fit["c"], c0=fit["c0"], k=fit["k"]))
+        models[group] = group_models if array_counts else group_models[0]
+
+    model_type = _EXPONENTIAL_PLATEAU_MODEL_TYPE
+    if array_counts:
+        model_type = hl.tarray(model_type)
+    return hl.literal(models, dtype=hl.tdict(model_group_type, model_type))
 
 
 def build_coverage_model(

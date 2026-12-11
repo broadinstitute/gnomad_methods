@@ -5,7 +5,8 @@ Every public name, and the private helpers the module had before it was split, a
 re-exported here, so the old import path still works:
 ``from gnomad.utils.constraint import X``.
 
-- ``constants``: coverage cutoff and default annotation and field lists.
+- ``constants``: coverage cutoff, plateau model forms, and default annotation and
+  field lists.
 - ``context``: mutation rates, mutation types, trinucleotide context, methylation
   levels, and GERP cutoffs on the context Table.
 - ``counts``: observed and possible variant counts and their sums by group.
@@ -26,6 +27,7 @@ from gnomad.utils.constraint.constants import (
     COVERAGE_CUTOFF,
     DEFAULT_FIELDS_TO_SUM,
     DEFAULT_GENCODE_ANNOTATIONS,
+    PLATEAU_MODEL_FORMS,
 )
 from gnomad.utils.constraint.context import (
     annotate_mutation_type,
@@ -103,6 +105,7 @@ __all__ = [
     "CLASSIC_LOF_ANNOTATIONS",
     "DEFAULT_FIELDS_TO_SUM",
     "DEFAULT_GENCODE_ANNOTATIONS",
+    "PLATEAU_MODEL_FORMS",
     "get_mu_annotation_expr",
     "annotate_with_mu",
     "annotate_mutation_type",

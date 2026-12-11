@@ -8,6 +8,16 @@ Low coverage sites require an extra calibration when computing the proportion of
 """
 
 
+PLATEAU_MODEL_FORMS = ("linear", "exponential")
+"""
+Forms of the plateau models that ``build_models`` can fit.
+
+``"linear"`` is ``intercept + slope * mu``. ``"exponential"`` is
+``1 - c - c0 * exp(-k * mu)``, which levels off at high mutation rates, where a line
+keeps rising.
+"""
+
+
 CLASSIC_LOF_ANNOTATIONS = (
     "stop_gained",
     "splice_donor_variant",

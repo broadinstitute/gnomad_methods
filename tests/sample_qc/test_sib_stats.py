@@ -447,6 +447,9 @@ class TestFilterToConsistentSiblingPairs:
             # A and T are duplicates/twins (no sibling row between them) with
             # sibling C: C has T as another sibling but A doesn't, so both go.
             ([("A", "C"), ("T", "C")], set()),
+            # Siblings A, B, C plus D paired only with C: only A-B have the
+            # same other siblings.
+            ([("A", "B"), ("A", "C"), ("B", "C"), ("C", "D")], {("A", "B")}),
         ],
     )
     def test_filter(

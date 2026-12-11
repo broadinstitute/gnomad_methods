@@ -1211,16 +1211,23 @@ def generate_sib_stats_expr(
     j_col: str = "j",
     strata: Dict[str, hl.expr.BooleanExpression] = {"raw": True},
     is_female: Optional[hl.expr.BooleanExpression] = None,
+    count_sharing_carriers: bool = False,
 ) -> hl.expr.StructExpression:
     """
     Generate a row-wise expression containing the number of alternate alleles in common between sibling pairs.
 
-    The sibling sharing counts can be stratified using additional filters using `stata`.
+    The sibling sharing counts can be stratified using additional filters using `strata`.
 
     .. note::
 
-        This function expects that the `mt` has either been split or filtered to only bi-allelics
-        If a sample has multiple sibling pairs, only one pair will be counted
+        This function expects that the `mt` has either been split or filtered to only bi-allelics.
+        Every sibling pair with both samples in `mt` is counted. A sample with
+        several siblings adds to ``n_sib_shared_variants`` once for each of its
+        pairs, but to ``ac_sibs`` only once. Samples not in any such pair are left
+        out of all counts.
+
+        Every pair in `sib_ht` is treated as a full-sibling pair. Remove unreliable
+        pairs first, for example siblings whose other siblings don't match.
 
     :param mt: Input matrix table
     :param sib_ht: Table defining sibling pairs with one sample in a col (`i_col`) and the second in another col (`j_col`)
@@ -1228,7 +1235,13 @@ def generate_sib_stats_expr(
     :param j_col: Column containing the 2nd sample of the pair in the relationship table
     :param strata: Dict with additional strata to use when computing shared sibling variant counts
     :param is_female: An optional column in mt giving the sample sex. If not given, counts are only computed for autosomes.
-    :return: A Table with the sibling shared variant counts
+    :param count_sharing_carriers: Whether to add ``n_sib_sharing_carriers_{stratum}``:
+        the number of samples who carry the variant and have a sibling who also
+        carries it. This equals the site AC only when every carrier is het and
+        shares the variant with a sibling. Default is False.
+    :return: Struct expression with ``n_sib_shared_variants_{stratum}`` and
+        ``ac_sibs_{stratum}`` for each key in `strata`, plus
+        ``n_sib_sharing_carriers_{stratum}`` if `count_sharing_carriers` is set.
     """
 
     def _get_alt_count(locus, gt, is_female):
@@ -1252,38 +1265,43 @@ def generate_sib_stats_expr(
             " variants in autosomes will be counted."
         )
 
-    # If a sample is in sib_ht more than one time, keep only one of the sibling pairs
-    # First filter to only samples found in mt to keep as many pairs as possible
+    # Keep sibling pairs whose samples are both in mt, and list each pair once even
+    # if it appears as both (A, B) and (B, A).
     s_to_keep = mt.aggregate_cols(hl.agg.collect_as_set(mt.s), _localize=False)
     sib_ht = sib_ht.filter(
         s_to_keep.contains(sib_ht[i_col].s) & s_to_keep.contains(sib_ht[j_col].s)
     )
-    sib_ht = sib_ht.add_index("sib_idx")
-    sib_ht = sib_ht.annotate(sibs=[sib_ht[i_col].s, sib_ht[j_col].s])
-    sib_ht = sib_ht.explode("sibs")
-    sib_ht = sib_ht.group_by("sibs").aggregate(
-        sib_idx=(hl.agg.take(sib_ht.sib_idx, 1, ordering=sib_ht.sib_idx)[0])
-    )
-    sib_ht = sib_ht.group_by(sib_ht.sib_idx).aggregate(sibs=hl.agg.collect(sib_ht.sibs))
-    sib_ht = sib_ht.filter(hl.len(sib_ht.sibs) == 2).persist()
-
+    pairs = sib_ht.key_by(sibs=hl.sorted([sib_ht[i_col].s, sib_ht[j_col].s])).select()
+    pairs = pairs.distinct().add_index("sib_idx").persist()
     logger.info(
-        "Generating sibling variant sharing counts using %d pairs.", sib_ht.count()
+        "Generating sibling variant sharing counts using %d pairs.", pairs.count()
     )
-    sib_ht = sib_ht.explode("sibs").key_by("sibs")[mt.s]
 
-    # Create sibling sharing counters
+    # List the pair indices for each sample. Samples in no pair get an empty list.
+    pairs = pairs.key_by().explode("sibs")
+    sample_pairs = pairs.group_by(pairs.sibs).aggregate(
+        sib_idxs=hl.agg.collect(pairs.sib_idx)
+    )
+    sib_idxs = hl.or_else(
+        sample_pairs[mt.s].sib_idxs,
+        hl.empty_array(sample_pairs.sib_idxs.dtype.element_type),
+    )
+    in_pair = hl.len(sib_idxs) > 0
+
     sib_stats = hl.struct(
         **{
             f"n_sib_shared_variants_{name}": hl.sum(
                 hl.agg.filter(
-                    expr,
-                    hl.agg.group_by(
-                        sib_ht.sib_idx,
-                        hl.or_missing(
-                            hl.agg.sum(hl.is_defined(mt.GT)) == 2,
-                            hl.agg.min(_get_alt_count(mt.locus, mt.GT, is_female)),
+                    expr & in_pair,
+                    hl.agg.explode(
+                        lambda idx: hl.agg.group_by(
+                            idx,
+                            hl.or_missing(
+                                hl.agg.sum(hl.is_defined(mt.GT)) == 2,
+                                hl.agg.min(_get_alt_count(mt.locus, mt.GT, is_female)),
+                            ),
                         ),
+                        sib_idxs,
                     ),
                 ).values()
             )
@@ -1294,11 +1312,36 @@ def generate_sib_stats_expr(
     sib_stats = sib_stats.annotate(
         **{
             f"ac_sibs_{name}": hl.agg.filter(
-                expr & hl.is_defined(sib_ht.sib_idx), hl.agg.sum(mt.GT.n_alt_alleles())
+                expr & in_pair, hl.agg.sum(mt.GT.n_alt_alleles())
             )
             for name, expr in strata.items()
         }
     )
+
+    if count_sharing_carriers:
+        is_carrier = _get_alt_count(mt.locus, mt.GT, is_female) > 0
+
+        def _n_sharing_carriers(
+            expr: hl.expr.BooleanExpression,
+        ) -> hl.expr.Int32Expression:
+            # For each sibling pair, list the siblings who carry the variant. A pair
+            # shares the variant when both siblings carry it.
+            pair_carriers = hl.agg.filter(
+                expr & in_pair & is_carrier,
+                hl.agg.explode(
+                    lambda idx: hl.agg.group_by(idx, hl.agg.collect(mt.s)), sib_idxs
+                ),
+            ).values()
+            sharing_pairs = pair_carriers.filter(lambda c: hl.len(c) == 2)
+            # Count each sample once, even if it shares with several siblings.
+            return hl.len(hl.set(hl.flatten(sharing_pairs)))
+
+        sib_stats = sib_stats.annotate(
+            **{
+                f"n_sib_sharing_carriers_{name}": _n_sharing_carriers(expr)
+                for name, expr in strata.items()
+            }
+        )
 
     return sib_stats
 

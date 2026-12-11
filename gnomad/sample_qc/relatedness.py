@@ -1210,21 +1210,19 @@ def filter_to_consistent_sibling_pairs(
     """
     Keep sibling pairs whose two samples have the same other siblings.
 
-    Full siblings share both parents, so in a real family every sibling is paired
-    with every other. A pair A-B is dropped if A has a sibling B lacks, or B has one
-    A lacks, since that pattern points to unreliable sibling calls.
+    Full siblings should all be paired with each other, so a pair A-B is dropped
+    if either sample has a sibling the other doesn't.
 
     .. note::
 
         This also drops the sibling pairs of a duplicate/twin pair that has another
-        sibling: the duplicate/twin row is not a sibling pair, and twins can't be
-        told apart from duplicates.
+        sibling, since twins can't be differentiated from duplicates.
 
     :param sib_ht: Table of sibling pairs with sample IDs in ``{i_col}.s`` and
         ``{j_col}.s``.
-    :param i_col: Column containing the 1st sample of each pair. Default is "i".
-    :param j_col: Column containing the 2nd sample of each pair. Default is "j".
-    :return: `sib_ht` filtered to pairs whose samples have the same other siblings.
+    :param i_col: Column with the first sample of each pair. Default is "i".
+    :param j_col: Column with the second sample of each pair. Default is "j".
+    :return: Filtered `sib_ht`.
     """
     pairs = sib_ht.key_by()
     i_s = pairs[i_col].s

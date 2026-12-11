@@ -1,9 +1,12 @@
 """Functions to build and apply the plateau and coverage models."""
 
 import logging
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import hail as hl
+import numpy as np
+import scipy.optimize
+import scipy.special
 
 from gnomad.utils.constraint.constants import COVERAGE_CUTOFF
 from gnomad.utils.constraint.context import annotate_mutation_type
@@ -15,6 +18,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger("constraint_utils")
 logger.setLevel(logging.INFO)
+
+_EXPONENTIAL_PLATEAU_STARTING_POINTS = tuple(
+    (c, 0.9, k_mean_mu) for c in (0.02, 0.2) for k_mean_mu in (0.1, 1.0, 10.0)
+)
+"""
+Starting points of the exponential plateau model fit, as ``(c, c0 / (1 - c), k * mean_mu)``.
+
+``mean_mu`` is the mean mutation rate over possible variants, so the starting points
+don't depend on the units of the mutation rate. ``k * mean_mu`` spans 0.1 to 10, for
+cohorts from small downsamplings to the full dataset. Six starting points follow the
+analysis that proposed the model, which didn't publish its own.
+"""
 
 
 def calibration_model_group_expr(
@@ -385,6 +400,121 @@ def build_plateau_models(
         model_group_expr = model_group_expr.annotate(cpg=cpg_expr)
 
     return hl.agg.group_by(model_group_expr, agg_expr)
+
+
+def _fit_exponential_plateau_model(
+    mu: np.ndarray,
+    possible_variants: np.ndarray,
+    observed_variants: np.ndarray,
+    starting_points: Tuple[
+        Tuple[float, float, float], ...
+    ] = _EXPONENTIAL_PLATEAU_STARTING_POINTS,
+) -> Dict[str, Any]:
+    """
+    Fit the exponential plateau model to the observed and possible counts of each mutation rate.
+
+    The model gives the probability that a possible variant of mutation rate ``mu`` is
+    observed as ``1 - c - c0 * exp(-k * mu)``. It rises with ``mu`` and levels off at
+    ``1 - c``, below 1, where a straight line would keep rising, and it is
+    ``1 - c - c0`` at a ``mu`` of 0. If the number of times a variant arose is Poisson
+    with mean ``k * mu``, the probability that it arose at least once is
+    ``1 - exp(-k * mu)``.
+
+    The fit maximizes the binomial log-likelihood of the observed counts, so each point
+    counts by its number of possible variants. The parameters are kept to
+    ``0 < c < 1``, ``0 <= c0 <= 1 - c``, and ``k > 0`` by fitting ``t`` in
+    ``c = expit(t[0])``, ``c0 = (1 - c) * sin(t[1]) ** 2``, and ``k = exp(t[2])``; the
+    sine reaches ``c0 = 1 - c``, a probability of 0 at a ``mu`` of 0. Nelder-Mead runs
+    from each starting point on ``mu`` divided by its mean over possible variants, so
+    the fit doesn't depend on the units of ``mu``, and the best fit is kept.
+
+    With no observed variants, the model is 0 at every ``mu``: ``c = 1``, ``c0 = 0``,
+    and ``k = 0``, as a line fit to zeros is ``[0, 0]``.
+
+    :param mu: Mutation rate of each point, e.g. each context, substitution, and
+        methylation level.
+    :param possible_variants: Number of possible variants of each point.
+    :param observed_variants: Number of observed variants of each point.
+    :param starting_points: Starting points as ``(c, c0 / (1 - c), k * mean_mu)``,
+        where ``mean_mu`` is the mean of ``mu`` over possible variants. Default is
+        ``_EXPONENTIAL_PLATEAU_STARTING_POINTS``.
+    :return: Dictionary with the fitted ``c``, ``c0``, and ``k`` (per unit of ``mu``),
+        and ``converged``, whether Nelder-Mead converged from the best starting point.
+    """
+    mu, n, o = (
+        np.asarray(x, dtype=np.float64)
+        for x in (mu, possible_variants, observed_variants)
+    )
+    if mu.ndim != 1 or not mu.shape == n.shape == o.shape:
+        raise ValueError(
+            "mu, possible_variants, and observed_variants must be 1-D arrays of the"
+            " same length."
+        )
+    if not np.all(np.isfinite(mu) & (mu > 0)):
+        raise ValueError("mu must be finite and positive.")
+    if not np.all((o >= 0) & (o <= n)):
+        raise ValueError("observed_variants must be between 0 and possible_variants.")
+
+    # Points with no possible variants have none observed either, so they add nothing
+    # to the likelihood or the mean of mu.
+    if o.sum() == 0:
+        return {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
+
+    mean_mu = np.average(mu, weights=n)
+    x = mu / mean_mu
+    n_total = n.sum()
+
+    def _neg_log_likelihood(t: np.ndarray) -> float:
+        """
+        Return the negative binomial log-likelihood per possible variant.
+
+        :param t: Transformed parameters.
+        :return: Negative log-likelihood divided by the number of possible variants.
+        """
+        c = scipy.special.expit(t[0])
+        c0_share = np.sin(t[1]) ** 2
+        k = np.exp(t[2])
+        # The probability observed, with expm1 so it stays exact when k * x is small,
+        # and its complement computed directly.
+        p = (1 - c) * ((1 - c0_share) - c0_share * np.expm1(-k * x))
+        q = c + (1 - c) * c0_share * np.exp(-k * x)
+        log_likelihood = scipy.special.xlogy(o, p) + scipy.special.xlogy(n - o, q)
+        return -log_likelihood.sum() / n_total
+
+    fits = []
+    for c_start, c0_share_start, k_mean_mu_start in starting_points:
+        t_start = np.array(
+            [
+                scipy.special.logit(c_start),
+                np.arcsin(np.sqrt(c0_share_start)),
+                np.log(k_mean_mu_start),
+            ]
+        )
+        fits.append(
+            scipy.optimize.minimize(
+                _neg_log_likelihood,
+                t_start,
+                method="Nelder-Mead",
+                options={
+                    # A simplex 0.5 wide, so a start can move across orders of
+                    # magnitude of k.
+                    "initial_simplex": np.vstack([t_start, t_start + 0.5 * np.eye(3)]),
+                    "xatol": 1e-8,
+                    "fatol": 1e-12,
+                    "maxiter": 10000,
+                    "maxfev": 20000,
+                },
+            )
+        )
+    best = min(fits, key=lambda fit: fit.fun)
+
+    c = float(scipy.special.expit(best.x[0]))
+    return {
+        "c": c,
+        "c0": (1 - c) * float(np.sin(best.x[1]) ** 2),
+        "k": float(np.exp(best.x[2]) / mean_mu),
+        "converged": bool(best.success),
+    }
 
 
 def build_coverage_model(

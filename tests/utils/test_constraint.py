@@ -1,9 +1,10 @@
 """Tests for the constraint utility module."""
 
 import math
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import hail as hl
+import numpy as np
 import pytest
 
 from gnomad.utils.constraint import (
@@ -32,6 +33,7 @@ from gnomad.utils.constraint import (
     variant_observed_expr,
     weighted_sum_agg_expr,
 )
+from gnomad.utils.constraint.models import _fit_exponential_plateau_model
 
 requires_qgamma = pytest.mark.skipif(
     not hasattr(hl, "qgamma"), reason="hl.qgamma requires Hail >= 0.2.137"
@@ -1615,6 +1617,100 @@ class TestBuildModels:
         assert _coverage_model(self.AUTOSOME_ROWS) == pytest.approx(
             _coverage_model(self.AUTOSOME_ROWS + chrx_rows)
         )
+
+
+class TestFitExponentialPlateauModel:
+    """Test the _fit_exponential_plateau_model function."""
+
+    # 92 points at the mutation rates of most contexts and 12 at those of methylated
+    # CpG transitions, which have fewer possible variants.
+    MU = np.concatenate(
+        [np.geomspace(0.09e-8, 2e-8, 92), np.linspace(2.5e-8, 14e-8, 12)]
+    )
+    POSSIBLE = np.concatenate([np.full(92, 200_000.0), np.full(12, 30_000.0)])
+
+    AUTOSOME_MODEL = (0.0332, 0.9632, 0.346e8)
+    """The autosome fit of the analysis that proposed the model, with ``k`` per unit mu."""
+
+    @classmethod
+    def _observed(cls, c: float, c0: float, k: float) -> np.ndarray:
+        """Return the observed counts the model gives, rounded to integers."""
+        return np.round(cls.POSSIBLE * (1 - c - c0 * np.exp(-k * cls.MU)))
+
+    @pytest.mark.parametrize(
+        "c, c0, k",
+        # The second has a probability of 0.07 at a mu of 0.
+        [AUTOSOME_MODEL, (0.03, 0.9, 0.5e8)],
+    )
+    def test_recovers_parameters(self, c: float, c0: float, k: float) -> None:
+        """Test that the fit recovers the parameters that gave the counts."""
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, self._observed(c, c0, k)
+        )
+
+        assert fit["converged"]
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx([c, c0, k], rel=1e-3)
+
+    def test_reaches_c0_bound(self) -> None:
+        """
+        Test that the fit reaches ``c0 = 1 - c``, a probability of 0 at a mu of 0.
+
+        The chrX non-PAR fit of the analysis that proposed the model is at the bound,
+        which a fit of ``c0 = (1 - c) * expit(t)`` could only approach.
+        """
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, self._observed(0.0767, 0.9233, 0.211e8)
+        )
+
+        assert fit["c"] + fit["c0"] == pytest.approx(1.0, abs=1e-6)
+        assert fit["k"] == pytest.approx(0.211e8, rel=1e-3)
+
+    @pytest.mark.parametrize("start", [(0.9, 0.1, 100.0), (0.5, 0.5, 0.001)])
+    def test_far_starting_point(self, start: Tuple[float, float, float]) -> None:
+        """Test that a starting point far from the fit still reaches it."""
+        observed = self._observed(*self.AUTOSOME_MODEL)
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, observed, starting_points=(start,)
+        )
+        expected = _fit_exponential_plateau_model(self.MU, self.POSSIBLE, observed)
+
+        for param in ["c", "c0", "k"]:
+            assert fit[param] == pytest.approx(expected[param], rel=1e-5)
+
+    def test_units_of_mu(self) -> None:
+        """Test that the fit doesn't depend on the units of mu, and ``k`` is per unit."""
+        observed = self._observed(*self.AUTOSOME_MODEL)
+        fit = _fit_exponential_plateau_model(self.MU, self.POSSIBLE, observed)
+        fit_per_1e8 = _fit_exponential_plateau_model(
+            self.MU * 1e8, self.POSSIBLE, observed
+        )
+
+        assert fit_per_1e8["c"] == pytest.approx(fit["c"], rel=1e-6)
+        assert fit_per_1e8["c0"] == pytest.approx(fit["c0"], rel=1e-6)
+        assert fit_per_1e8["k"] == pytest.approx(fit["k"] * 1e-8, rel=1e-6)
+
+    def test_no_observed_variants(self) -> None:
+        """Test that no observed variants give a model of 0 at every mu, as a line does."""
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, np.zeros_like(self.MU)
+        )
+
+        assert fit == {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
+
+    @pytest.mark.parametrize(
+        "mu, possible, observed",
+        [
+            ([1e-8, 2e-8], [10, 10], [1]),
+            ([1e-8, 0.0], [10, 10], [1, 1]),
+            ([1e-8, 2e-8], [10, 10], [1, 11]),
+        ],
+    )
+    def test_invalid_input(
+        self, mu: List[float], possible: List[int], observed: List[int]
+    ) -> None:
+        """Test that mismatched lengths, a mu of 0, or more observed than possible raise."""
+        with pytest.raises(ValueError):
+            _fit_exponential_plateau_model(mu, possible, observed)
 
 
 class TestCalibrationModelGroupExpr:

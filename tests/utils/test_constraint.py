@@ -1907,6 +1907,38 @@ class TestApplyPlateauModels:
 
         assert result == pytest.approx([1.1, 0.5])
 
+    def test_single_exponential_model(self) -> None:
+        """Test that a struct of c, c0, and k gives 1 - c - c0 * exp(-k * mu)."""
+        result = hl.eval(
+            apply_plateau_models(
+                hl.float64(0.5), hl.literal(hl.Struct(c=0.1, c0=0.8, k=2.0))
+            )
+        )
+
+        assert result == pytest.approx(0.9 - 0.8 * math.exp(-1.0))
+
+    def test_array_of_exponential_models(self) -> None:
+        """Test that an array of exponential models returns one prediction per model."""
+        result = hl.eval(
+            apply_plateau_models(
+                hl.float64(0.5),
+                hl.literal(
+                    [hl.Struct(c=0.1, c0=0.8, k=2.0), hl.Struct(c=0.0, c0=1.0, k=1.0)]
+                ),
+            )
+        )
+
+        assert result == pytest.approx([0.9 - 0.8 * math.exp(-1.0), 1 - math.exp(-0.5)])
+
+    @pytest.mark.parametrize(
+        "plateau_models",
+        [hl.Struct(c=0.1, c0=0.8), [hl.Struct(a=1.0)], 0.5],
+    )
+    def test_invalid_model(self, plateau_models: Any) -> None:
+        """Test that a model of neither form raises."""
+        with pytest.raises(ValueError):
+            apply_plateau_models(hl.float64(0.5), hl.literal(plateau_models))
+
 
 class TestCoverageCorrectionExpr:
     """Test the coverage_correction_expr function."""
@@ -2044,6 +2076,26 @@ class TestApplyModels:
 
         assert result.coverage_correction == pytest.approx(0.6)
         assert result.expected_variants == pytest.approx(3.3 * 0.6)
+        assert result.mu == pytest.approx(1.5 * 0.6)
+
+    def test_exponential_model_with_coverage_model(self) -> None:
+        """Test that an exponential plateau model is applied with the coverage model."""
+        result = hl.eval(
+            apply_models(
+                hl.float64(0.5),
+                hl.literal(hl.Struct(c=0.1, c0=0.8, k=2.0)),
+                hl.int64(3),
+                coverage_model=(0.5, 0.01),
+                coverage_expr=hl.int32(10),
+                cpg_expr=hl.bool(False),
+                log10_coverage=False,
+            )
+        )
+
+        ppo = 0.9 - 0.8 * math.exp(-1.0)
+        assert result.predicted_proportion_observed == pytest.approx(ppo)
+        assert result.coverage_correction == pytest.approx(0.6)
+        assert result.expected_variants == pytest.approx(ppo * 3 * 0.6)
         assert result.mu == pytest.approx(1.5 * 0.6)
 
     def test_max_coverage_correction(self) -> None:

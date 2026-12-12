@@ -403,6 +403,9 @@ def build_plateau_models(
     ``DictExpression`` keyed by the grouping struct. Otherwise the result is the
     regression beta directly.
 
+    These are the linear plateau models; ``build_models`` with
+    ``plateau_model_form="exponential"`` fits the exponential ones.
+
     :param mu_snp_expr: Mutation rate expression.
     :param observed_variants_expr: Observed variant counts (scalar or array).
     :param possible_variants_expr: Possible variant counts (scalar or array).
@@ -659,18 +662,22 @@ def build_coverage_model(
 
 def apply_plateau_models(
     mu_expr: hl.Float64Expression,
-    plateau_models_expr: hl.ArrayExpression,
+    plateau_models_expr: Union[hl.ArrayExpression, hl.StructExpression],
 ) -> Union[hl.ArrayExpression, hl.Float64Expression]:
     """
     Compute the predicted probability observed.
 
     The predicted probability observed is computed as the mutation rate adjusted by the
-    plateau model.
+    plateau model, in either form ``build_models`` fits, read from the model's type: a
+    linear model, ``[intercept, slope]``, gives ``intercept + slope * mu``, and an
+    exponential model, a struct of ``c``, ``c0``, and ``k``, gives
+    ``1 - c - c0 * exp(-k * mu)``.
 
     :param mu_expr: Mutation rate expression.
-    :param plateau_models_expr: This can be either a single plateau model, where the
-        first element is the intercept and the second element is the slope, or an array
-        of plateau models.
+    :param plateau_models_expr: This can be either a single plateau model, linear (an
+        array where the first element is the intercept and the second element is the
+        slope) or exponential (a struct of float64 ``c``, ``c0``, and ``k``), or an
+        array of plateau models.
     :return: Float64Expression of the predicted probability observed, or an
         ArrayExpression of them when ``plateau_models_expr`` is an array of models.
     """
@@ -687,6 +694,32 @@ def apply_plateau_models(
         ppo_expr = mu_expr * slope + intercept
 
         return ppo_expr
+
+    def _apply_exponential_model(
+        plateau_model: hl.StructExpression,
+    ) -> hl.Float64Expression:
+        """
+        Apply the exponential plateau model to the mutation rate expression.
+
+        :param plateau_model: StructExpression of the plateau model.
+        :return: Float64Expression of the predicted probability observed.
+        """
+        return (
+            1 - plateau_model.c - plateau_model.c0 * hl.exp(-plateau_model.k * mu_expr)
+        )
+
+    model_type = plateau_models_expr.dtype
+    if model_type == _EXPONENTIAL_PLATEAU_MODEL_TYPE:
+        return _apply_exponential_model(plateau_models_expr)
+    if model_type == hl.tarray(_EXPONENTIAL_PLATEAU_MODEL_TYPE):
+        return plateau_models_expr.map(_apply_exponential_model)
+    if not isinstance(model_type, hl.tarray) or isinstance(
+        model_type.element_type, hl.tstruct
+    ):
+        raise ValueError(
+            "A plateau model must be [intercept, slope] or a struct of float64 c, c0,"
+            f" and k, or an array of them, not {model_type}."
+        )
 
     if plateau_models_expr.dtype.element_type == hl.tarray(hl.tfloat64):
         return plateau_models_expr.map(lambda x: _apply_model(x))
@@ -768,7 +801,7 @@ def coverage_correction_expr(
 
 def apply_models(
     mu_expr: hl.expr.Float64Expression,
-    plateau_models_expr: hl.expr.ArrayExpression,
+    plateau_models_expr: Union[hl.expr.ArrayExpression, hl.expr.StructExpression],
     possible_variants_expr: hl.expr.Int64Expression,
     coverage_model: Optional[
         Union[Tuple[float, float], hl.expr.ArrayNumericExpression]
@@ -799,8 +832,10 @@ def apply_models(
         aggregated expected counts.
 
     :param mu_expr: Mutation rate expression.
-    :param plateau_models_expr: Single plateau model (array of [intercept,
-        slope]) or an array of plateau models.
+    :param plateau_models_expr: Single plateau model, linear (array of [intercept,
+        slope]) or exponential (struct of ``c``, ``c0``, and ``k``), or an array of
+        plateau models, as returned by ``build_models``. The form is read from the
+        type (see :func:`apply_plateau_models`).
     :param possible_variants_expr: Possible variant counts to multiply the
         predicted proportion observed by.
     :param coverage_model: Coverage model as ``[intercept, slope]``, either a tuple of

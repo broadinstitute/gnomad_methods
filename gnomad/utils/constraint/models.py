@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import hail as hl
 import numpy as np
 import scipy.optimize
-import scipy.special
+from scipy.special import expit, logit, xlogy  # pylint: disable=no-name-in-module
 
 from gnomad.utils.constraint.constants import COVERAGE_CUTOFF, PLATEAU_MODEL_FORMS
 from gnomad.utils.constraint.context import annotate_mutation_type
@@ -530,21 +530,21 @@ def _fit_exponential_plateau_model(
         :param t: Transformed parameters.
         :return: Negative log-likelihood divided by the number of possible variants.
         """
-        c = scipy.special.expit(t[0])
+        c = expit(t[0])
         c0_share = np.sin(t[1]) ** 2
         k = np.exp(t[2])
         # The probability observed, with expm1 so it stays exact when k * x is small,
         # and its complement computed directly.
         p = (1 - c) * ((1 - c0_share) - c0_share * np.expm1(-k * x))
         q = c + (1 - c) * c0_share * np.exp(-k * x)
-        log_likelihood = scipy.special.xlogy(o, p) + scipy.special.xlogy(n - o, q)
+        log_likelihood = xlogy(o, p) + xlogy(n - o, q)
         return -log_likelihood.sum() / n_total
 
     fits = []
     for c_start, c0_share_start, k_mean_mu_start in starting_points:
         t_start = np.array(
             [
-                scipy.special.logit(c_start),
+                logit(c_start),
                 np.arcsin(np.sqrt(c0_share_start)),
                 np.log(k_mean_mu_start),
             ]
@@ -567,7 +567,7 @@ def _fit_exponential_plateau_model(
         )
     best = min(fits, key=lambda fit: fit.fun)
 
-    c = float(scipy.special.expit(best.x[0]))
+    c = float(expit(best.x[0]))
     return {
         "c": c,
         "c0": (1 - c) * float(np.sin(best.x[1]) ** 2),

@@ -1846,18 +1846,40 @@ class TestFitExponentialPlateauModel:
 
         assert fit == {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
 
+    def test_mutation_rate_of_zero(self) -> None:
+        """
+        Test that a point with a mu of 0 is fit, where the model is ``1 - c - c0``.
+
+        A group with nothing observed in the mutation rate calculation gets a mu of 0,
+        as can happen with the mutation rates of a small region.
+        """
+        c, c0, k = self.AUTOSOME_MODEL
+        mu = np.append(self.MU, 0.0)
+        possible = np.append(self.POSSIBLE, 200_000.0)
+        observed = np.append(self._observed(c, c0, k), round(200_000 * (1 - c - c0)))
+        fit = _fit_exponential_plateau_model(mu, possible, observed)
+
+        assert fit["converged"]
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx([c, c0, k], rel=1e-3)
+
     @pytest.mark.parametrize(
         "mu, possible, observed",
         [
             ([1e-8, 2e-8], [10, 10], [1]),
-            ([1e-8, 0.0], [10, 10], [1, 1]),
+            ([1e-8, -2e-8], [10, 10], [1, 1]),
+            ([0.0, 0.0], [10, 10], [1, 1]),
             ([1e-8, 2e-8], [10, 10], [1, 11]),
         ],
     )
     def test_invalid_input(
         self, mu: List[float], possible: List[int], observed: List[int]
     ) -> None:
-        """Test that mismatched lengths, a mu of 0, or more observed than possible raise."""
+        """
+        Test that invalid inputs raise.
+
+        They are mismatched lengths, a negative mu, no positive mu, and more observed
+        than possible.
+        """
         with pytest.raises(ValueError):
             _fit_exponential_plateau_model(mu, possible, observed)
 

@@ -492,7 +492,8 @@ def _fit_exponential_plateau_model(
     and ``k = 0``, as a line fit to zeros is ``[0, 0]``.
 
     :param mu: Mutation rate of each point, e.g. each context, substitution, and
-        methylation level.
+        methylation level. A rate of 0 is allowed (the model gives ``1 - c - c0``
+        there), but some point with possible variants must have a positive rate.
     :param possible_variants: Number of possible variants of each point.
     :param observed_variants: Number of observed variants of each point.
     :param starting_points: Starting points as ``(c, c0 / (1 - c), k * mean_mu)``,
@@ -510,8 +511,8 @@ def _fit_exponential_plateau_model(
             "mu, possible_variants, and observed_variants must be 1-D arrays of the"
             " same length."
         )
-    if not np.all(np.isfinite(mu) & (mu > 0)):
-        raise ValueError("mu must be finite and positive.")
+    if not np.all(np.isfinite(mu) & (mu >= 0)):
+        raise ValueError("mu must be finite and not negative.")
     if not np.all((o >= 0) & (o <= n)):
         raise ValueError("observed_variants must be between 0 and possible_variants.")
 
@@ -521,6 +522,8 @@ def _fit_exponential_plateau_model(
         return {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
 
     mean_mu = np.average(mu, weights=n)
+    if mean_mu == 0:
+        raise ValueError("mu must be positive at some point with possible variants.")
     x = mu / mean_mu
     n_total = n.sum()
 

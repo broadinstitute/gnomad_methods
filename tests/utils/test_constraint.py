@@ -1709,6 +1709,32 @@ class TestBuildModels:
                     [c, c0, k], rel=1e-3
                 )
 
+    def test_linear_plateau_models(self) -> None:
+        """
+        Test the linear plateau model of each model group and frequency entry.
+
+        Each is the least squares line of the proportion observed on the mutation rate
+        through the high coverage points, so a model fit to the low coverage point or
+        to the wrong entry fails.
+        """
+        ht = self._exponential_ht()
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht, ht.cov, model_group_expr=model_group_expr, skip_coverage_model=True
+        )
+
+        mu = np.geomspace(0.1e-8, 14e-8, 20)
+        for group, group_models in hl.eval(plateau_models).items():
+            expected = self.EXPONENTIAL_MODELS[group.genomic_region]
+            assert len(group_models) == len(expected)
+            for model, (c, c0, k) in zip(group_models, expected):
+                proportion = np.round(1e6 * (1 - c - c0 * np.exp(-k * mu))) / 1e6
+                slope, intercept = np.polyfit(mu, proportion, 1)
+                assert model == pytest.approx([intercept, slope], rel=1e-6)
+
     def test_exponential_coverage_model_matches_linear(self) -> None:
         """
         Test that the coverage model doesn't depend on the plateau model form.

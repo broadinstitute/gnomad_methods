@@ -1779,7 +1779,7 @@ class TestFitExponentialPlateauModel:
     POSSIBLE = np.concatenate([np.full(92, 200_000.0), np.full(12, 30_000.0)])
 
     AUTOSOME_MODEL = (0.0332, 0.9632, 0.346e8)
-    """The autosome fit of the analysis that proposed the model, with ``k`` per unit mu."""
+    """An autosome-like model ``(c, c0, k)``, with ``k`` per unit mu."""
 
     @classmethod
     def _observed(cls, c: float, c0: float, k: float) -> np.ndarray:
@@ -1804,8 +1804,8 @@ class TestFitExponentialPlateauModel:
         """
         Test that the fit reaches ``c0 = 1 - c``, a probability of 0 at a mu of 0.
 
-        The chrX non-PAR fit of the analysis that proposed the model is at the bound,
-        which a fit of ``c0 = (1 - c) * expit(t)`` could only approach.
+        The counts come from a model on the bound, which a fit of
+        ``c0 = (1 - c) * expit(t)`` could only approach.
         """
         fit = _fit_exponential_plateau_model(
             self.MU, self.POSSIBLE, self._observed(0.0767, 0.9233, 0.211e8)

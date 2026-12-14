@@ -23,12 +23,13 @@ _EXPONENTIAL_PLATEAU_STARTING_POINTS = tuple(
     (c, 0.9, k_mean_mu) for c in (0.02, 0.2) for k_mean_mu in (0.1, 1.0, 10.0)
 )
 """
-Starting points of the exponential plateau model fit, as ``(c, c0 / (1 - c), k * mean_mu)``.
+Starting points of the exponential plateau model fit.
 
-``mean_mu`` is the mean mutation rate over possible variants, so the starting points
-don't depend on the units of the mutation rate. ``k * mean_mu`` spans 0.1 to 10, for
-cohorts from small downsamplings to the full dataset. Six starting points follow the
-analysis that proposed the model, which didn't publish its own.
+Each is ``(c, c0 / (1 - c), k * mean_mu)``, where ``mean_mu`` is the mean mutation
+rate over possible variants, so the starting points don't depend on the units of the
+mutation rate. They pair two values of ``c`` with ``k * mean_mu`` of 0.1, 1, and 10.
+``k * mean_mu`` is smaller for smaller cohorts, such as downsamplings, but the fit
+moves far from its starting points, and the best of the six fits is kept.
 """
 
 _EXPONENTIAL_PLATEAU_MODEL_TYPE = hl.tstruct(

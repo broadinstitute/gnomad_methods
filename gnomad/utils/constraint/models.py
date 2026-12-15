@@ -46,8 +46,9 @@ class PlateauModelForm(NamedTuple):
         variants, and possible variants expressions and the ``weighted`` flag.
     :ivar apply: Function of a model and a mutation rate expression that returns the
         predicted proportion observed.
-    :ivar fit: Function of the result of ``agg`` and the ``weighted`` flag that
-        returns the model, for a form fit on the driver. Default is None.
+    :ivar fit: Function of the result of ``agg``, the ``weighted`` flag, and a label
+        naming the model group and frequency entry (for its messages) that returns
+        the model, for a form fit on the driver. Default is None.
     """
 
     model_type: hl.HailType
@@ -55,7 +56,7 @@ class PlateauModelForm(NamedTuple):
     apply: Callable[
         [hl.expr.Expression, hl.expr.Float64Expression], hl.expr.Float64Expression
     ]
-    fit: Optional[Callable[[Any, bool], Any]] = None
+    fit: Optional[Callable[[Any, bool, str], Any]] = None
 
 
 PlateauModelForms = Union[
@@ -629,7 +630,7 @@ def _fit_exponential_plateau_model(
 
 
 def _fit_exponential_plateau_points(
-    points: List[hl.Struct], weighted: bool = True
+    points: List[hl.Struct], weighted: bool = True, label: str = "a model group"
 ) -> hl.Struct:
     """
     Fit the exponential plateau model to the points collected for one model.
@@ -638,6 +639,8 @@ def _fit_exponential_plateau_points(
         each point, as the exponential form's ``agg`` collects them.
     :param weighted: Whether to weight each point by its possible variants. Default is
         True.
+    :param label: Model group and frequency entry of the model, for the warning when
+        the fit doesn't converge. Default is "a model group".
     :return: Struct of ``c``, ``c0``, and ``k``.
     """
     fit = _fit_exponential_plateau_model(
@@ -648,8 +651,9 @@ def _fit_exponential_plateau_points(
     )
     if not fit["converged"]:
         logger.warning(
-            "An exponential plateau model didn't converge; the fit with the highest"
-            " likelihood is kept."
+            "The exponential plateau model of %s didn't converge; the fit with the"
+            " highest likelihood is kept.",
+            label,
         )
     return hl.Struct(c=fit["c"], c0=fit["c0"], k=fit["k"])
 
@@ -741,9 +745,12 @@ def _fit_plateau_models(
     fit = plateau_model_form.fit
     models = {
         group: (
-            [fit(entry, weighted) for entry in group_data]
+            [
+                fit(entry_data, weighted, f"{group}, frequency entry {entry}")
+                for entry, entry_data in enumerate(group_data)
+            ]
             if counts_are_arrays
-            else fit(group_data, weighted)
+            else fit(group_data, weighted, str(group))
         )
         for group, group_data in data.items()
     }

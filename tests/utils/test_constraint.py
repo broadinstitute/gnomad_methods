@@ -1,5 +1,6 @@
 """Tests for the constraint utility module."""
 
+import logging
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 import scipy.optimize
 
+import gnomad.utils.constraint.models as constraint_models
 from gnomad.utils.constraint import (
     PLATEAU_MODEL_FORMS,
     PlateauModelForm,
@@ -1832,6 +1834,45 @@ class TestBuildModels:
             return hl.eval(plateau_models)
 
         assert _models(ht.union(missing_ht)) == _models(ht)
+
+    def test_exponential_not_converged_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a fit that didn't converge is logged with its group and entry.
+
+        Every fit is made to report that it didn't converge, so each region and
+        frequency entry gets one warning that names it, and its model is still kept.
+        """
+        monkeypatch.setattr(
+            constraint_models,
+            "_fit_exponential_plateau_model",
+            lambda *args, **kwargs: {"c": 0.1, "c0": 0.5, "k": 1.0, "converged": False},
+        )
+        ht = self._exponential_ht()
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            models = hl.eval(plateau_models)
+
+        warnings = [m for m in caplog.messages if "didn't converge" in m]
+        assert len(warnings) == 4
+        for region in self.EXPONENTIAL_MODELS:
+            for entry in range(2):
+                assert any(
+                    region in m and f"frequency entry {entry}" in m for m in warnings
+                )
+        assert models[hl.Struct(genomic_region="chrx_nonpar")][1] == hl.Struct(
+            c=0.1, c0=0.5, k=1.0
+        )
 
     @pytest.mark.parametrize("weighted", [False, True])
     def test_linear_plateau_models(self, weighted: bool) -> None:

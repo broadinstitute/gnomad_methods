@@ -1711,6 +1711,48 @@ class TestBuildModels:
                     [c, c0, k], rel=1e-3
                 )
 
+    def test_exponential_skips_missing_points(self) -> None:
+        """
+        Test that a point with a missing mutation rate is left out of the exponential fit.
+
+        ``hl.agg.linreg`` skips such a point for the lines; the exponential fit would
+        otherwise raise on it.
+        """
+        ht = self._exponential_ht()
+        missing_ht = hl.Table.parallelize(
+            [
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": 99,
+                    "mu_snp": None,
+                    "cpg": False,
+                    "genomic_region": "autosome_or_par",
+                    "cov": 40,
+                    "observed_variants": [5, 5],
+                    "possible_variants": 1_000_000,
+                }
+            ],
+            ht.row.dtype,
+        )
+
+        def _models(ht: hl.Table) -> Dict[hl.Struct, Any]:
+            """Return the exponential plateau models of each region of ``ht``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            return hl.eval(plateau_models)
+
+        assert _models(ht.union(missing_ht)) == _models(ht)
+
     def test_linear_plateau_models(self) -> None:
         """
         Test the linear plateau model of each model group and frequency entry.

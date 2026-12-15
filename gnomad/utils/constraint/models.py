@@ -660,8 +660,10 @@ PLATEAU_MODEL_FORMS = {
     ),
     "exponential": PlateauModelForm(
         model_type=hl.tstruct(c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64),
-        agg=lambda mu, observed, possible, weighted: hl.agg.collect(
-            hl.struct(mu=mu, observed=observed, possible=possible)
+        # Skip points with a missing value, as hl.agg.linreg does for the lines.
+        agg=lambda mu, observed, possible, weighted: hl.agg.filter(
+            hl.is_defined(mu) & hl.is_defined(observed) & hl.is_defined(possible),
+            hl.agg.collect(hl.struct(mu=mu, observed=observed, possible=possible)),
         ),
         apply=lambda model, mu: 1 - model.c - model.c0 * hl.exp(-model.k * mu),
         fit=_fit_exponential_plateau_points,

@@ -1833,30 +1833,46 @@ class TestBuildModels:
 
         assert _models(ht.union(missing_ht)) == _models(ht)
 
-    def test_linear_plateau_models(self) -> None:
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_linear_plateau_models(self, weighted: bool) -> None:
         """
         Test the linear plateau model of each model group and frequency entry.
 
         Each is the least squares line of the proportion observed on the mutation rate
         through the high coverage points, so a model fit to the low coverage point or
-        to the wrong entry fails.
+        to the wrong entry fails. The points have unequal possible counts, so the
+        default unweighted line and the line weighted by possible counts differ.
         """
         ht = self._exponential_ht()
+        # Scale each point's counts by its methylation level + 1, keeping its
+        # proportion observed.
+        scale = ht.methylation_level + 1
+        ht = ht.annotate(
+            observed_variants=ht.observed_variants.map(lambda o: o * scale),
+            possible_variants=ht.possible_variants * scale,
+        )
         model_group_expr = hl.struct(
             high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
             model_group=hl.struct(genomic_region=ht.genomic_region),
         )
         _, plateau_models = build_models(
-            ht, ht.cov, model_group_expr=model_group_expr, skip_coverage_model=True
+            ht,
+            ht.cov,
+            weighted=weighted,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
         )
 
         mu = np.geomspace(0.1e-8, 14e-8, 20)
+        possible = 1e6 * np.arange(1, 21)
         for group, group_models in hl.eval(plateau_models).items():
             expected = self.EXPONENTIAL_MODELS[group.genomic_region]
             assert len(group_models) == len(expected)
             for model, (c, c0, k) in zip(group_models, expected):
                 proportion = np.round(1e6 * (1 - c - c0 * np.exp(-k * mu))) / 1e6
-                slope, intercept = np.polyfit(mu, proportion, 1)
+                slope, intercept = np.polyfit(
+                    mu, proportion, 1, w=np.sqrt(possible) if weighted else None
+                )
                 assert model == pytest.approx([intercept, slope], rel=1e-6)
 
     def test_exponential_coverage_model_matches_linear(self) -> None:

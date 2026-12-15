@@ -1715,6 +1715,82 @@ class TestBuildModels:
                     [c, c0, k], rel=1e-3
                 )
 
+    def test_exponential_plateau_models_with_array_possible(self) -> None:
+        """
+        Test exponential models when the possible counts are arrays too.
+
+        Each frequency entry has its own possible counts, unequal across points (rising
+        for one entry and falling for the other), so a fit given another entry's
+        possible counts, or one that ignores ``weighted``, fails.
+        """
+        mu = np.geomspace(0.1e-8, 14e-8, 20)
+        possible = [
+            np.arange(1, 21, dtype=np.int64) * 20_000,
+            np.arange(20, 0, -1, dtype=np.int64) * 3_000,
+        ]
+        rows = []
+        expected = {}
+        for region, models in self.EXPONENTIAL_MODELS.items():
+            observed = [
+                np.round(entry_possible * (1 - c - c0 * np.exp(-k * mu))).astype(
+                    np.int64
+                )
+                for entry_possible, (c, c0, k) in zip(possible, models)
+            ]
+            expected[region] = [
+                _fit_exponential_plateau_model(
+                    mu, entry_possible, entry_observed, weighted=True
+                )
+                for entry_possible, entry_observed in zip(possible, observed)
+            ]
+            rows.extend(
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": level,
+                    "mu_snp": float(mu[level]),
+                    "cpg": False,
+                    "genomic_region": region,
+                    "cov": 40,
+                    "observed_variants": [int(entry[level]) for entry in observed],
+                    "possible_variants": [int(entry[level]) for entry in possible],
+                }
+                for level in range(len(mu))
+            )
+        ht = hl.Table.parallelize(
+            rows,
+            hl.tstruct(
+                context=hl.tstr,
+                ref=hl.tstr,
+                alt=hl.tstr,
+                methylation_level=hl.tint32,
+                mu_snp=hl.tfloat64,
+                cpg=hl.tbool,
+                genomic_region=hl.tstr,
+                cov=hl.tint32,
+                observed_variants=hl.tarray(hl.tint64),
+                possible_variants=hl.tarray(hl.tint64),
+            ),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=True,
+            model_group_expr=hl.struct(
+                high_or_low_coverage="high",
+                model_group=hl.struct(genomic_region=ht.genomic_region),
+            ),
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        for group, group_models in hl.eval(plateau_models).items():
+            for model, fit in zip(group_models, expected[group.genomic_region]):
+                assert [model.c, model.c0, model.k] == pytest.approx(
+                    [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+                )
+
     def test_exponential_skips_missing_points(self) -> None:
         """
         Test that a point with a missing mutation rate is left out of the exponential fit.

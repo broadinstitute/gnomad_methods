@@ -1893,6 +1893,13 @@ class TestBuildModels:
         assert plateau_models.dtype.value_type == hl.tstruct(
             c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
         )
+        # Both high coverage points have 5 of 10 possible variants observed, so the
+        # fit is flat at 0.5 (its parameters aren't identifiable, but its value is).
+        (model,) = hl.eval(plateau_models).values()
+        for mu in (1e-8, 2e-8):
+            assert 1 - model.c - model.c0 * math.exp(-model.k * mu) == pytest.approx(
+                0.5, abs=1e-6
+            )
 
     def test_unknown_plateau_model_form(self) -> None:
         """Test that an unknown form raises."""

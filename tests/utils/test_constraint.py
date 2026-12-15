@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import hail as hl
 import numpy as np
 import pytest
+import scipy.optimize
 
 from gnomad.utils.constraint import (
     PLATEAU_MODEL_FORMS,
@@ -35,7 +36,10 @@ from gnomad.utils.constraint import (
     variant_observed_expr,
     weighted_sum_agg_expr,
 )
-from gnomad.utils.constraint.models import _fit_exponential_plateau_model
+from gnomad.utils.constraint.models import (
+    _EXPONENTIAL_PLATEAU_STARTING_POINTS,
+    _fit_exponential_plateau_model,
+)
 
 requires_qgamma = pytest.mark.skipif(
     not hasattr(hl, "qgamma"), reason="hl.qgamma requires Hail >= 0.2.137"
@@ -1876,10 +1880,93 @@ class TestFitExponentialPlateauModel:
     AUTOSOME_MODEL = (0.0332, 0.9632, 0.346e8)
     """An autosome-like model ``(c, c0, k)``, with ``k`` per unit mu."""
 
+    SPARSE = (
+        np.array([1.5e-9, 2.3e-9, 7.3e-9, 1.14e-8, 1.34e-8, 2.64e-8, 3.82e-8, 8.34e-8]),
+        np.array([1251, 117, 229, 14389, 1114, 78844, 4248, 30198], dtype=np.float64),
+        np.array([137, 31, 132, 8625, 814, 78443, 3832, 21932], dtype=np.float64),
+    )
+    """Sparse counts ``(mu, possible, observed)`` on which some starts stop early."""
+
     @classmethod
     def _observed(cls, c: float, c0: float, k: float) -> np.ndarray:
         """Return the observed counts the model gives, rounded to integers."""
         return np.round(cls.POSSIBLE * (1 - c - c0 * np.exp(-k * cls.MU)))
+
+    @staticmethod
+    def _log_likelihood(
+        fit: Dict[str, Any],
+        mu: np.ndarray,
+        possible: np.ndarray,
+        observed: np.ndarray,
+    ) -> float:
+        """Return the binomial log-likelihood of a fit, without its constant term."""
+        p = 1 - fit["c"] - fit["c0"] * np.exp(-fit["k"] * mu)
+        return float(
+            np.sum(observed * np.log(p) + (possible - observed) * np.log1p(-p))
+        )
+
+    def test_several_starting_points(self) -> None:
+        """
+        Test that the best of the starting points is kept on sparse counts.
+
+        On these counts, the first starting point alone stops at a flat model (``c0``
+        near 0) about 4,600 log-likelihood units worse, and still reports convergence,
+        so a fit that kept the first start, or any single one, fails.
+        """
+        fit = _fit_exponential_plateau_model(*self.SPARSE)
+        first_start = _fit_exponential_plateau_model(
+            *self.SPARSE, starting_points=(_EXPONENTIAL_PLATEAU_STARTING_POINTS[0],)
+        )
+
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            [0.0891, 0.9109, 1.672e8], rel=1e-3
+        )
+        assert first_start["converged"] and first_start["c0"] < 1e-6
+        assert self._log_likelihood(fit, *self.SPARSE) > (
+            self._log_likelihood(first_start, *self.SPARSE) + 1000
+        )
+
+    def test_noisy_counts(self) -> None:
+        """
+        Test the fit on noisy counts with unequal possible variants.
+
+        It matches a constrained fit of the same likelihood in ``c``, ``c0``, and
+        ``k`` directly (SLSQP), and its likelihood is at least as high.
+        """
+        rng = np.random.default_rng(3)
+        c, c0, k = self.AUTOSOME_MODEL
+        possible = rng.integers(500, 300_000, len(self.MU)).astype(np.float64)
+        observed = rng.binomial(
+            possible.astype(np.int64), 1 - c - c0 * np.exp(-k * self.MU)
+        ).astype(np.float64)
+        fit = _fit_exponential_plateau_model(self.MU, possible, observed)
+
+        mean_mu = np.average(self.MU, weights=possible)
+
+        def _neg_log_likelihood(params: np.ndarray) -> float:
+            """Return the negative log-likelihood per possible variant of c, c0, k."""
+            params_fit = {"c": params[0], "c0": params[1], "k": params[2] / mean_mu}
+            return (
+                -self._log_likelihood(params_fit, self.MU, possible, observed)
+                / possible.sum()
+            )
+
+        other = scipy.optimize.minimize(
+            _neg_log_likelihood,
+            [0.05, 0.9, 0.3],
+            method="SLSQP",
+            bounds=[(1e-9, 1), (0, 1), (1e-6, 100)],
+            constraints=[{"type": "ineq", "fun": lambda params: 1 - sum(params[:2])}],
+            options={"ftol": 1e-15, "maxiter": 1000},
+        )
+
+        assert other.success
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            [other.x[0], other.x[1], other.x[2] / mean_mu], rel=1e-4
+        )
+        assert self._log_likelihood(fit, self.MU, possible, observed) >= (
+            -other.fun * possible.sum() - 1e-6
+        )
 
     @pytest.mark.parametrize(
         "c, c0, k",

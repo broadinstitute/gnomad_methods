@@ -540,7 +540,11 @@ def _fit_exponential_plateau_model(
         where ``mean_mu`` is the mean of ``mu`` over possible variants. Default is
         ``_EXPONENTIAL_PLATEAU_STARTING_POINTS``.
     :return: Dictionary with the fitted ``c``, ``c0``, and ``k`` (per unit of ``mu``),
-        and ``converged``, whether Nelder-Mead converged from the best starting point.
+        and ``converged``, whether Nelder-Mead stopped before ``maxiter`` or
+        ``maxfev`` from the best starting point. It doesn't mean that every start
+        reached the same fit: on sparse counts a start can stop at a flat model
+        (``c0`` near 0) and still converge, which is why the best of several starts is
+        kept.
     """
     mu, n, o = (
         np.asarray(x, dtype=np.float64)

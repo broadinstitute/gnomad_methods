@@ -5,14 +5,14 @@ Every public name, and the private helpers the module had before it was split, a
 re-exported here, so the old import path still works:
 ``from gnomad.utils.constraint import X``.
 
-- ``constants``: coverage cutoff, plateau model forms, and default annotation and
-  field lists.
+- ``constants``: coverage cutoff and default annotation and field lists.
 - ``context``: mutation rates, mutation types, trinucleotide context, methylation
   levels, and GERP cutoffs on the context Table.
 - ``counts``: observed and possible variant counts and their sums by group.
 - ``grouping``: consequence groups, VEP grouping fields, and genetic ancestry
   downsamplings.
-- ``models``: building and applying the plateau and coverage models.
+- ``models``: the plateau model forms, and building and applying the plateau and
+  coverage models.
 - ``metrics``: pLI, the o/e confidence interval, z-scores, flags, and GENCODE
   annotations.
 - ``ranking``: ranks and percentile bins.
@@ -27,7 +27,6 @@ from gnomad.utils.constraint.constants import (
     COVERAGE_CUTOFF,
     DEFAULT_FIELDS_TO_SUM,
     DEFAULT_GENCODE_ANNOTATIONS,
-    PLATEAU_MODEL_FORMS,
 )
 from gnomad.utils.constraint.context import (
     annotate_mutation_type,
@@ -67,6 +66,9 @@ from gnomad.utils.constraint.metrics import (
     oe_confidence_interval,
 )
 from gnomad.utils.constraint.models import (
+    PLATEAU_MODEL_FORMS,
+    PlateauModelForm,
+    PlateauModelForms,
     apply_models,
     apply_plateau_models,
     build_coverage_model,
@@ -105,7 +107,6 @@ __all__ = [
     "CLASSIC_LOF_ANNOTATIONS",
     "DEFAULT_FIELDS_TO_SUM",
     "DEFAULT_GENCODE_ANNOTATIONS",
-    "PLATEAU_MODEL_FORMS",
     "get_mu_annotation_expr",
     "annotate_with_mu",
     "annotate_mutation_type",
@@ -126,6 +127,9 @@ __all__ = [
     "get_constraint_grouping_expr",
     "annotate_exploded_vep_for_constraint_groupings",
     "calibration_model_group_expr",
+    "PLATEAU_MODEL_FORMS",
+    "PlateauModelForm",
+    "PlateauModelForms",
     "build_models",
     "build_plateau_models",
     "build_coverage_model",

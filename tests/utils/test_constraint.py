@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from gnomad.utils.constraint import (
+    PLATEAU_MODEL_FORMS,
+    PlateauModelForm,
     _resolve_row_annotation_expr,
     aggregate_constraint_metrics_expr,
     annotate_bins_by_threshold,
@@ -1754,18 +1756,69 @@ class TestBuildModels:
             c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
         )
 
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"plateau_model_form": "quadratic"},
-            {"plateau_model_form": "exponential", "weighted": True},
-        ],
-    )
-    def test_invalid_plateau_model_form(self, kwargs: Dict[str, Any]) -> None:
-        """Test that an unknown form, or weights with the exponential form, raise."""
+    def test_unknown_plateau_model_form(self) -> None:
+        """Test that an unknown form raises."""
         ht = self._models_ht(self.AUTOSOME_ROWS)
-        with pytest.raises(ValueError):
-            build_models(ht, ht.cov, **kwargs)
+        with pytest.raises(ValueError, match="Unknown plateau model form"):
+            build_models(ht, ht.cov, plateau_model_form="quadratic")
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_weighted_exponential_plateau_models(self, weighted: bool) -> None:
+        """
+        Test that ``weighted`` reaches the exponential fit.
+
+        The points have unequal possible counts and noisy observed counts, so the
+        weighted and unweighted fits differ, and each must match the fit of the same
+        points with the same ``weighted``.
+        """
+        rng = np.random.default_rng(0)
+        mu = np.geomspace(0.1e-8, 14e-8, 15)
+        possible = rng.integers(200, 200_000, len(mu))
+        observed = rng.binomial(possible, 1 - 0.03 - 0.95 * np.exp(-0.4e8 * mu))
+        ht = hl.Table.parallelize(
+            [
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": level,
+                    "mu_snp": float(m),
+                    "cpg": False,
+                    "cov": 40,
+                    "observed_variants": int(o),
+                    "possible_variants": int(p),
+                }
+                for level, (m, p, o) in enumerate(zip(mu, possible, observed))
+            ],
+            hl.tstruct(
+                context=hl.tstr,
+                ref=hl.tstr,
+                alt=hl.tstr,
+                methylation_level=hl.tint32,
+                mu_snp=hl.tfloat64,
+                cpg=hl.tbool,
+                cov=hl.tint32,
+                observed_variants=hl.tint64,
+                possible_variants=hl.tint64,
+            ),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=weighted,
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        (model,) = hl.eval(plateau_models).values()
+        fit = _fit_exponential_plateau_model(mu, possible, observed, weighted=weighted)
+        other = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=not weighted
+        )
+        assert [model.c, model.c0, model.k] == pytest.approx(
+            [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+        )
+        assert model.k != pytest.approx(other["k"], rel=1e-3)
 
 
 class TestFitExponentialPlateauModel:
@@ -1908,6 +1961,97 @@ class TestFitExponentialPlateauModel:
         """
         with pytest.raises(ValueError):
             _fit_exponential_plateau_model(mu, possible, observed)
+
+
+class TestPlateauModelForms:
+    """Test building and applying plateau model forms through ``PlateauModelForm``."""
+
+    @staticmethod
+    def _build(
+        plateau_model_form: Any,
+    ) -> Tuple[hl.Table, hl.expr.Expression]:
+        """Build the plateau models of each region of ``_exponential_ht``."""
+        ht = TestBuildModels._exponential_ht()
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
+            plateau_model_form=plateau_model_form,
+        )
+        return ht, plateau_models
+
+    def test_custom_form(self) -> None:
+        """
+        Test that a form not in PLATEAU_MODEL_FORMS can be built and applied.
+
+        The form is a proportion observed of ``c * mu``, with ``c`` the observed
+        variants per unit of mutation rate. Applying its models needs the form, since
+        their type doesn't name it.
+        """
+        proportional = PlateauModelForm(
+            model_type=hl.tstruct(rate=hl.tfloat64),
+            agg=lambda mu, observed, possible, weighted: hl.struct(
+                rate=hl.agg.sum(observed) / hl.agg.sum(possible * mu)
+            ),
+            apply=lambda model, mu: model.rate * mu,
+        )
+        ht, plateau_models = self._build(proportional)
+        models = hl.eval(plateau_models)
+
+        high = ht.filter(ht.cov >= 30).collect()
+        for region in TestBuildModels.EXPONENTIAL_MODELS:
+            points = [row for row in high if row.genomic_region == region]
+            for entry, model in enumerate(models[hl.Struct(genomic_region=region)]):
+                rate = sum(row.observed_variants[entry] for row in points) / sum(
+                    row.possible_variants * row.mu_snp for row in points
+                )
+                assert model.rate == pytest.approx(rate)
+
+        model = plateau_models[hl.Struct(genomic_region="autosome_or_par")]
+        applied = apply_plateau_models(hl.float64(1e-8), model, proportional)
+        assert hl.eval(applied) == pytest.approx(
+            [m.rate * 1e-8 for m in hl.eval(model)]
+        )
+        with pytest.raises(ValueError, match="plateau_model_form"):
+            apply_plateau_models(hl.float64(1e-8), model)
+
+    def test_several_forms(self) -> None:
+        """
+        Test that several forms are built in one pass and applied side by side.
+
+        Each form's models match building that form alone, and ``apply_models`` gives
+        each form's predicted proportion observed and expected variants by name.
+        """
+        forms = ["linear", "exponential"]
+        _, plateau_models = self._build(forms)
+        models = hl.eval(plateau_models)
+        for form in forms:
+            _, alone = self._build(form)
+            assert models[form] == hl.eval(alone)
+
+        group = hl.Struct(genomic_region="autosome_or_par")
+        applied = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                hl.struct(**{form: plateau_models[form][group] for form in models}),
+                hl.int64(1000),
+                cpg_expr=hl.bool(False),
+                coverage_expr=hl.int32(40),
+            )
+        )
+        exponential = models["exponential"][group][0]
+        ppo = 1 - exponential.c - exponential.c0 * math.exp(-exponential.k * 1e-8)
+        assert applied.expected_variants.exponential[0] == pytest.approx(1000 * ppo)
+        intercept, slope = models["linear"][group][0]
+        assert applied.predicted_proportion_observed.linear[0] == pytest.approx(
+            intercept + slope * 1e-8
+        )
+        assert set(models) == set(PLATEAU_MODEL_FORMS)
 
 
 class TestCalibrationModelGroupExpr:

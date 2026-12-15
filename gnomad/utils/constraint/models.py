@@ -1,14 +1,14 @@
 """Functions to build and apply the plateau and coverage models."""
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import hail as hl
 import numpy as np
 import scipy.optimize
 from scipy.special import expit, logit, xlogy  # pylint: disable=no-name-in-module
 
-from gnomad.utils.constraint.constants import COVERAGE_CUTOFF, PLATEAU_MODEL_FORMS
+from gnomad.utils.constraint.constants import COVERAGE_CUTOFF
 from gnomad.utils.constraint.context import annotate_mutation_type
 from gnomad.utils.constraint.counts import _build_sum_agg_struct
 
@@ -32,10 +32,39 @@ mutation rate. They pair two values of ``c`` with ``k * mean_mu`` of 0.1, 1, and
 moves far from its starting points, and the best of the six fits is kept.
 """
 
-_EXPONENTIAL_PLATEAU_MODEL_TYPE = hl.tstruct(
-    c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
-)
-"""Type of an exponential plateau model, ``1 - c - c0 * exp(-k * mu)``."""
+
+class PlateauModelForm(NamedTuple):
+    """
+    Form of a plateau model: how to build it and how to apply it.
+
+    ``build_plateau_models`` runs ``agg`` for each model group (and frequency entry).
+    For a form that an aggregation can't fit, ``agg`` collects the data and
+    ``build_models`` calls ``fit`` on the driver to get each model.
+
+    :ivar model_type: Hail type of one model.
+    :ivar agg: Aggregation that builds a model from the mutation rate, observed
+        variants, and possible variants expressions and the ``weighted`` flag.
+    :ivar apply: Function of a model and a mutation rate expression that returns the
+        predicted proportion observed.
+    :ivar fit: Function of the result of ``agg`` and the ``weighted`` flag that
+        returns the model, for a form fit on the driver. Default is None.
+    """
+
+    model_type: hl.HailType
+    agg: Callable[..., hl.expr.Expression]
+    apply: Callable[
+        [hl.expr.Expression, hl.expr.Float64Expression], hl.expr.Float64Expression
+    ]
+    fit: Optional[Callable[[Any, bool], Any]] = None
+
+
+PlateauModelForms = Union[
+    str, PlateauModelForm, List[str], Dict[str, Union[str, PlateauModelForm]]
+]
+"""
+One plateau model form, or several: a list of names in ``PLATEAU_MODEL_FORMS``, or a
+dict of forms (or their names) by name.
+"""
 
 
 def calibration_model_group_expr(
@@ -126,8 +155,11 @@ def build_models(
     skip_coverage_model: bool = False,
     log10_coverage: bool = True,
     additional_grouping: Tuple[str, ...] = (),
-    plateau_model_form: str = "linear",
-) -> Tuple[Optional[hl.expr.ArrayNumericExpression], hl.expr.DictExpression]:
+    plateau_model_form: PlateauModelForms = "linear",
+) -> Tuple[
+    Optional[hl.expr.ArrayNumericExpression],
+    Union[hl.expr.DictExpression, hl.expr.StructExpression],
+]:
     """
     Build coverage and plateau models.
 
@@ -149,13 +181,11 @@ def build_models(
         - x: `mu_snp` - mutation rate
         - y: proportion observed ('observed_variants' / 'possible_variants')
 
-    ``plateau_model_form`` sets the form of the plateau models:
-
-        - "linear": a linear regression of y on x, ``[intercept, slope]``.
-        - "exponential": ``1 - c - c0 * exp(-k * x)``, a struct of ``c``, ``c0``, and
-          ``k``, fit to the counts by binomial maximum likelihood on the driver. It
-          levels off at high mutation rates, where a line keeps rising, so one model
-          can fit CpG and non-CpG sites: leave ``cpg`` out of ``model_group`` for that.
+    ``plateau_model_form`` sets the form of the plateau models, linear by default (see
+    ``PLATEAU_MODEL_FORMS``). A form that an aggregation can't fit, such as
+    "exponential", is fit on the driver, so ``build_models`` then evaluates the
+    aggregation of ``ht`` when it is called. Several forms can be built in the same
+    pass, to compare or apply them side by side.
 
     This function also builds models (coverage models) to calibrate the proportion of
     expected variation at low coverage sites (sites below `high_cov_definition`).
@@ -198,10 +228,8 @@ def build_models(
 
     :param ht: Input Table.
     :param coverage_expr: Expression that defines the coverage metric.
-    :param weighted: Whether to weight the linear plateau models by
-        'possible_variants'. The exponential fit already weighs each point by its
-        possible variants, so it can't be combined with "exponential". Default is
-        False.
+    :param weighted: Whether to weight each point of the plateau models by its
+        'possible_variants'. Default is False.
     :param keys: Annotations used to group observed and possible variant counts.
         Default is ("context", "ref", "alt", "methylation_level").
     :param model_group_expr: Expression with ``high_or_low_coverage`` and
@@ -221,24 +249,24 @@ def build_models(
         the coverage model. Default is True.
     :param additional_grouping: Additional annotations to group by before
         counting the observed and possible variants. Default is ().
-    :param plateau_model_form: Form of the plateau models, one of
-        ``PLATEAU_MODEL_FORMS``: "linear" or "exponential". Default is "linear".
+    :param plateau_model_form: Form of the plateau models, or its name in
+        ``PLATEAU_MODEL_FORMS``, or several forms (see ``PlateauModelForms``). Default
+        is "linear".
     :return: Tuple of (coverage model, plateau models). The coverage model is an
         ``[intercept, slope]`` ArrayNumericExpression, or None when
-        ``skip_coverage_model`` is True; it is the same for both plateau model forms.
+        ``skip_coverage_model`` is True; it is the same for every plateau model form.
         The plateau models are a DictExpression of each model group's model, or an
-        array of them, one per frequency entry, when the counts are arrays.
+        array of them, one per frequency entry, when the counts are arrays. With
+        several forms, they are a struct of each form's models by name.
     """
-    if plateau_model_form not in PLATEAU_MODEL_FORMS:
-        raise ValueError(
-            f"plateau_model_form must be one of {PLATEAU_MODEL_FORMS}, not"
-            f" {plateau_model_form!r}."
-        )
-    if weighted and plateau_model_form == "exponential":
-        raise ValueError(
-            "weighted applies only to the linear plateau models: the exponential fit"
-            " already weighs each point by its possible variants."
-        )
+    several_forms = isinstance(plateau_model_form, (list, dict))
+    if isinstance(plateau_model_form, list):
+        plateau_model_form = {name: name for name in plateau_model_form}
+    elif not several_forms:
+        plateau_model_form = {"plateau": plateau_model_form}
+    forms = {
+        name: _get_plateau_model_form(form) for name, form in plateau_model_form.items()
+    }
 
     if model_group_expr is None:
         # Define whether the variant should be included in the high or low coverage
@@ -287,28 +315,24 @@ def build_models(
 
     # Build plateau models.
     is_high_expr = ht.build_model.high_or_low_coverage == "high"
-    if plateau_model_form == "linear":
-        plateau_agg_expr = build_plateau_models(
-            ht.mu_snp,
-            ht.observed_variants,
-            ht.possible_variants,
-            model_group_expr=ht.build_model.model_group,
-            weighted=weighted,
-        )
-    else:
-        # The exponential models are fit on the driver, so collect each model
-        # group's points.
-        plateau_agg_expr = hl.agg.group_by(
-            ht.build_model.model_group,
-            hl.agg.collect(
-                hl.struct(
-                    mu_snp=ht.mu_snp,
-                    observed_variants=ht.observed_variants,
-                    possible_variants=ht.possible_variants,
-                )
+    agg_expr = {
+        "plateau": hl.agg.filter(
+            is_high_expr,
+            hl.struct(
+                **{
+                    name: build_plateau_models(
+                        ht.mu_snp,
+                        ht.observed_variants,
+                        ht.possible_variants,
+                        model_group_expr=ht.build_model.model_group,
+                        weighted=weighted,
+                        plateau_model_form=form,
+                    )
+                    for name, form in forms.items()
+                }
             ),
         )
-    agg_expr = {"plateau": hl.agg.filter(is_high_expr, plateau_agg_expr)}
+    }
 
     if not skip_coverage_model:
         # The coverage model is only built using the full dataset observed variants
@@ -346,20 +370,29 @@ def build_models(
         )
 
     models = ht.aggregate(hl.struct(**agg_expr), _localize=False)
-    plateau_models = models.plateau
-    if plateau_model_form == "exponential":
-        # Evaluate the aggregation once: fit the plateau models from its points, and
-        # build the coverage model from its value rather than aggregating again.
+    driver_fits = {name: form for name, form in forms.items() if form.fit is not None}
+    if driver_fits:
+        # The aggregation collected these forms' data; fit their models on the driver.
         local_models = hl.eval(models)
-        plateau_models = _fit_exponential_plateau_models(
-            local_models.plateau,
-            models.dtype["plateau"].key_type,
-            array_counts=any(
-                isinstance(expr, hl.expr.ArrayExpression)
-                for expr in (ht.observed_variants, ht.possible_variants)
-            ),
+        counts_are_arrays = isinstance(
+            ht.observed_variants, hl.expr.ArrayExpression
+        ) or isinstance(ht.possible_variants, hl.expr.ArrayExpression)
+        models = hl.literal(local_models, models.dtype)
+        models = models.annotate(
+            plateau=models.plateau.annotate(
+                **{
+                    name: _fit_plateau_models(
+                        local_models.plateau[name],
+                        models.plateau[name].dtype.key_type,
+                        form,
+                        weighted,
+                        counts_are_arrays,
+                    )
+                    for name, form in driver_fits.items()
+                }
+            )
         )
-        models = hl.literal(local_models, dtype=models.dtype)
+    plateau_models = models.plateau if several_forms else models.plateau["plateau"]
 
     # Build coverage model.
     coverage_model = None
@@ -391,66 +424,67 @@ def build_plateau_models(
     weighted: bool = False,
     cpg_expr: Optional[hl.expr.BooleanExpression] = None,
     model_group_expr: Optional[hl.expr.StructExpression] = None,
+    plateau_model_form: Union[str, PlateauModelForm] = "linear",
 ) -> Union[hl.expr.DictExpression, hl.expr.ArrayExpression, hl.expr.StructExpression]:
     """
     Build plateau models to calibrate mutation rate against proportion observed.
 
-    Fits a linear regression of ``observed_variants_expr / possible_variants_expr``
-    on ``mu_snp_expr``. When either observed or possible expressions are arrays
-    (e.g., one model per downsampling), the regression is applied element-wise
-    via ``hl.agg.array_agg``.
+    Builds each model with the ``agg`` of ``plateau_model_form``. By default that is a
+    linear regression of ``observed_variants_expr / possible_variants_expr`` on
+    ``mu_snp_expr``. For a form with a ``fit``, the result is the data each fit needs,
+    and ``build_models`` fits the models. When either observed or possible
+    expressions are arrays (e.g., one model per downsampling), a model is built for
+    each element via ``hl.agg.array_agg``.
 
     When ``model_group_expr`` or ``cpg_expr`` is provided, the result is a
     ``DictExpression`` keyed by the grouping struct. Otherwise the result is the
     regression beta directly.
 
-    These are the linear plateau models; ``build_models`` with
-    ``plateau_model_form="exponential"`` fits the exponential ones.
-
     :param mu_snp_expr: Mutation rate expression.
     :param observed_variants_expr: Observed variant counts (scalar or array).
     :param possible_variants_expr: Possible variant counts (scalar or array).
-    :param weighted: If True, use weighted least squares with
-        ``possible_variants_expr`` as weights. Default is False.
+    :param weighted: If True, weight each point by its possible variants
+        (``possible_variants_expr``). Default is False.
     :param cpg_expr: Boolean expression indicating CpG sites. When provided,
         adds a ``cpg`` field to the grouping struct.
     :param model_group_expr: Struct expression to group by in the aggregation.
-    :return: Regression betas, optionally grouped by ``model_group_expr``
-        (and/or ``cpg_expr``).
+    :param plateau_model_form: Form of the plateau models, or its name in
+        ``PLATEAU_MODEL_FORMS``. Default is "linear".
+    :return: Models, optionally grouped by ``model_group_expr`` (and/or
+        ``cpg_expr``).
     """
     obs_is_array = isinstance(observed_variants_expr, hl.expr.ArrayExpression)
     pos_is_array = isinstance(possible_variants_expr, hl.expr.ArrayExpression)
+    plateau_model_form = _get_plateau_model_form(plateau_model_form)
 
-    def _linreg(
+    def _build_model(
         o: hl.expr.NumericExpression,
         p: hl.expr.NumericExpression,
-    ) -> hl.expr.StructExpression:
+    ) -> hl.expr.Expression:
         """
-        Run linear regression of observed/possible on mutation rate.
+        Build the plateau model of observed/possible on mutation rate.
 
         :param o: Observed variant count expression.
         :param p: Possible variant count expression.
-        :return: Regression beta coefficients.
+        :return: Plateau model, or the data its fit needs.
         """
-        return hl.agg.linreg(
-            o / p, [1, mu_snp_expr], weight=p if weighted else None
-        ).beta
+        return plateau_model_form.agg(mu_snp_expr, o, p, weighted)
 
     if obs_is_array and pos_is_array:
         agg_expr = hl.agg.array_agg(
-            lambda x: _linreg(*x),
+            lambda x: _build_model(*x),
             hl.zip(observed_variants_expr, possible_variants_expr),
         )
     elif obs_is_array:
         agg_expr = hl.agg.array_agg(
-            lambda x: _linreg(x, possible_variants_expr), observed_variants_expr
+            lambda x: _build_model(x, possible_variants_expr), observed_variants_expr
         )
     elif pos_is_array:
         agg_expr = hl.agg.array_agg(
-            lambda x: _linreg(observed_variants_expr, x), possible_variants_expr
+            lambda x: _build_model(observed_variants_expr, x), possible_variants_expr
         )
     else:
-        agg_expr = _linreg(observed_variants_expr, possible_variants_expr)
+        agg_expr = _build_model(observed_variants_expr, possible_variants_expr)
 
     if model_group_expr is None and cpg_expr is None:
         return agg_expr
@@ -590,56 +624,127 @@ def _fit_exponential_plateau_model(
     }
 
 
-def _fit_exponential_plateau_models(
-    points: Dict[hl.Struct, List[hl.Struct]],
-    model_group_type: hl.tstruct,
-    array_counts: bool,
+def _fit_exponential_plateau_points(
+    points: List[hl.Struct], weighted: bool = True
+) -> hl.Struct:
+    """
+    Fit the exponential plateau model to the points collected for one model.
+
+    :param points: Structs of the ``mu``, ``observed``, and ``possible`` variants of
+        each point, as the exponential form's ``agg`` collects them.
+    :param weighted: Whether to weight each point by its possible variants. Default is
+        True.
+    :return: Struct of ``c``, ``c0``, and ``k``.
+    """
+    fit = _fit_exponential_plateau_model(
+        [point.mu for point in points],
+        [point.possible for point in points],
+        [point.observed for point in points],
+        weighted=weighted,
+    )
+    if not fit["converged"]:
+        logger.warning(
+            "An exponential plateau model didn't converge; the fit with the highest"
+            " likelihood is kept."
+        )
+    return hl.Struct(c=fit["c"], c0=fit["c0"], k=fit["k"])
+
+
+PLATEAU_MODEL_FORMS = {
+    "linear": PlateauModelForm(
+        model_type=hl.tarray(hl.tfloat64),
+        agg=lambda mu, observed, possible, weighted: hl.agg.linreg(
+            observed / possible, [1, mu], weight=possible if weighted else None
+        ).beta,
+        apply=lambda model, mu: model[0] + model[1] * mu,
+    ),
+    "exponential": PlateauModelForm(
+        model_type=hl.tstruct(c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64),
+        agg=lambda mu, observed, possible, weighted: hl.agg.collect(
+            hl.struct(mu=mu, observed=observed, possible=possible)
+        ),
+        apply=lambda model, mu: 1 - model.c - model.c0 * hl.exp(-model.k * mu),
+        fit=_fit_exponential_plateau_points,
+    ),
+}
+"""
+Plateau model forms by name.
+
+- "linear": ``[intercept, slope]`` of a linear regression of the proportion observed
+  on the mutation rate.
+- "exponential": struct of ``c``, ``c0``, and ``k`` of ``1 - c - c0 * exp(-k * mu)``,
+  fit by binomial maximum likelihood (see ``_fit_exponential_plateau_model``). It
+  levels off at ``1 - c`` at high mutation rates, where a line keeps rising.
+"""
+
+
+def _get_plateau_model_form(
+    plateau_model_form: Optional[Union[str, PlateauModelForm]] = None,
+    model_type: Optional[hl.HailType] = None,
+) -> PlateauModelForm:
+    """
+    Return a plateau model form given as a form, by name, or by its models' type.
+
+    :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.
+        Default is None, which finds the form in ``PLATEAU_MODEL_FORMS`` by
+        ``model_type``.
+    :param model_type: Type of a model, or of an array of models. Default is None.
+    :return: Plateau model form.
+    """
+    if isinstance(plateau_model_form, PlateauModelForm):
+        return plateau_model_form
+    if plateau_model_form is not None:
+        if plateau_model_form not in PLATEAU_MODEL_FORMS:
+            raise ValueError(
+                f"Unknown plateau model form {plateau_model_form!r}, expected one of"
+                f" {list(PLATEAU_MODEL_FORMS)}."
+            )
+        return PLATEAU_MODEL_FORMS[plateau_model_form]
+
+    forms = [
+        form
+        for form in PLATEAU_MODEL_FORMS.values()
+        if model_type in (form.model_type, hl.tarray(form.model_type))
+    ]
+    if len(forms) != 1:
+        raise ValueError(
+            f"Can't tell the plateau model form of models of type {model_type}; pass"
+            " plateau_model_form."
+        )
+    return forms[0]
+
+
+def _fit_plateau_models(
+    data: Dict[hl.Struct, Any],
+    key_type: hl.HailType,
+    plateau_model_form: PlateauModelForm,
+    weighted: bool,
+    counts_are_arrays: bool,
 ) -> hl.expr.DictExpression:
     """
-    Fit the exponential plateau model of each model group and frequency entry.
+    Fit each model group's plateau model, or one per frequency entry, on the driver.
 
-    :param points: Each model group's points, structs of ``mu_snp``,
-        ``observed_variants``, and ``possible_variants``. The counts are single counts
-        or, when ``array_counts`` is True, arrays with one per frequency entry (a
-        single count then serves every entry).
-    :param model_group_type: Type of the model groups.
-    :param array_counts: Whether ``observed_variants`` or ``possible_variants`` is an
-        array, so that each model group gets an array of models, one per frequency
-        entry.
-    :return: DictExpression of each model group's model, a struct of ``c``, ``c0``,
-        and ``k``, or an array of them when ``array_counts`` is True.
+    :param data: What the form's ``agg`` collected for each model group, or a list of
+        it, one per frequency entry, when ``counts_are_arrays``.
+    :param key_type: Type of the model groups.
+    :param plateau_model_form: Form of the plateau models.
+    :param weighted: Whether to weight each point by its possible variants.
+    :param counts_are_arrays: Whether there is a model per frequency entry.
+    :return: DictExpression of the models by model group.
     """
-    models = {}
-    for group, group_points in points.items():
-        mu = np.array([point.mu_snp for point in group_points], dtype=np.float64)
-        counts = []
-        for field in ("observed_variants", "possible_variants"):
-            values = np.array(
-                [point[field] for point in group_points], dtype=np.float64
-            )
-            # One column per frequency entry.
-            counts.append(values if values.ndim == 2 else values[:, np.newaxis])
-        observed, possible = np.broadcast_arrays(*counts)
-
-        group_models = []
-        for entry in range(observed.shape[1]):
-            fit = _fit_exponential_plateau_model(
-                mu, possible[:, entry], observed[:, entry]
-            )
-            if not fit["converged"]:
-                logger.warning(
-                    "The exponential plateau model of %s, frequency entry %d, didn't"
-                    " converge; the fit with the highest likelihood is kept.",
-                    group,
-                    entry,
-                )
-            group_models.append(hl.Struct(c=fit["c"], c0=fit["c0"], k=fit["k"]))
-        models[group] = group_models if array_counts else group_models[0]
-
-    model_type = _EXPONENTIAL_PLATEAU_MODEL_TYPE
-    if array_counts:
+    fit = plateau_model_form.fit
+    models = {
+        group: (
+            [fit(entry, weighted) for entry in group_data]
+            if counts_are_arrays
+            else fit(group_data, weighted)
+        )
+        for group, group_data in data.items()
+    }
+    model_type = plateau_model_form.model_type
+    if counts_are_arrays:
         model_type = hl.tarray(model_type)
-    return hl.literal(models, dtype=hl.tdict(model_group_type, model_type))
+    return hl.literal(models, hl.tdict(key_type, model_type))
 
 
 def build_coverage_model(
@@ -676,69 +781,50 @@ def build_coverage_model(
 
 def apply_plateau_models(
     mu_expr: hl.Float64Expression,
-    plateau_models_expr: Union[hl.ArrayExpression, hl.StructExpression],
-) -> Union[hl.ArrayExpression, hl.Float64Expression]:
+    plateau_models_expr: hl.expr.Expression,
+    plateau_model_form: Optional[PlateauModelForms] = None,
+) -> Union[hl.ArrayExpression, hl.Float64Expression, hl.StructExpression]:
     """
     Compute the predicted probability observed.
 
     The predicted probability observed is computed as the mutation rate adjusted by the
-    plateau model, in either form ``build_models`` fits, read from the model's type: a
-    linear model, ``[intercept, slope]``, gives ``intercept + slope * mu``, and an
-    exponential model, a struct of ``c``, ``c0``, and ``k``, gives
-    ``1 - c - c0 * exp(-k * mu)``.
+    plateau model, with the ``apply`` of the model's ``PlateauModelForm``.
 
     :param mu_expr: Mutation rate expression.
-    :param plateau_models_expr: This can be either a single plateau model, linear (an
-        array where the first element is the intercept and the second element is the
-        slope) or exponential (a struct of float64 ``c``, ``c0``, and ``k``), or an
-        array of plateau models.
+    :param plateau_models_expr: A single plateau model, such as ``[intercept, slope]``
+        for a linear model, or an array of plateau models. Models of several forms
+        are a struct of each form's models by name.
+    :param plateau_model_form: Form of the models, or its name in
+        ``PLATEAU_MODEL_FORMS``, or several forms (see ``PlateauModelForms``). Default
+        is None, which finds the form in ``PLATEAU_MODEL_FORMS`` by the type of
+        ``plateau_models_expr``, or by its field names for several forms.
     :return: Float64Expression of the predicted probability observed, or an
         ArrayExpression of them when ``plateau_models_expr`` is an array of models.
+        For several forms, a StructExpression of them by name.
     """
-
-    def _apply_model(plateau_model: hl.ArrayExpression) -> hl.Float64Expression:
-        """
-        Apply the plateau model to the mutation rate expression.
-
-        :param plateau_model: ArrayExpression of the plateau model.
-        :return: Float64Expression of the predicted probability observed.
-        """
-        slope = plateau_model[1]
-        intercept = plateau_model[0]
-        ppo_expr = mu_expr * slope + intercept
-
-        return ppo_expr
-
-    def _apply_exponential_model(
-        plateau_model: hl.StructExpression,
-    ) -> hl.Float64Expression:
-        """
-        Apply the exponential plateau model to the mutation rate expression.
-
-        :param plateau_model: StructExpression of the plateau model.
-        :return: Float64Expression of the predicted probability observed.
-        """
-        return (
-            1 - plateau_model.c - plateau_model.c0 * hl.exp(-plateau_model.k * mu_expr)
-        )
-
     model_type = plateau_models_expr.dtype
-    if model_type == _EXPONENTIAL_PLATEAU_MODEL_TYPE:
-        return _apply_exponential_model(plateau_models_expr)
-    if model_type == hl.tarray(_EXPONENTIAL_PLATEAU_MODEL_TYPE):
-        return plateau_models_expr.map(_apply_exponential_model)
-    if not isinstance(model_type, hl.tarray) or isinstance(
-        model_type.element_type, hl.tstruct
+    if (
+        plateau_model_form is None
+        and isinstance(model_type, hl.tstruct)
+        and len(model_type) > 0
+        and all(name in PLATEAU_MODEL_FORMS for name in model_type)
     ):
-        raise ValueError(
-            "A plateau model must be [intercept, slope] or a struct of float64 c, c0,"
-            f" and k, or an array of them, not {model_type}."
+        plateau_model_form = list(model_type)
+    if isinstance(plateau_model_form, (list, dict)):
+        if isinstance(plateau_model_form, list):
+            plateau_model_form = {name: name for name in plateau_model_form}
+        return hl.struct(
+            **{
+                name: apply_plateau_models(mu_expr, plateau_models_expr[name], form)
+                for name, form in plateau_model_form.items()
+            }
         )
 
-    if plateau_models_expr.dtype.element_type == hl.tarray(hl.tfloat64):
-        return plateau_models_expr.map(lambda x: _apply_model(x))
+    form = _get_plateau_model_form(plateau_model_form, model_type)
+    if model_type == hl.tarray(form.model_type):
+        return plateau_models_expr.map(lambda model: form.apply(model, mu_expr))
 
-    return _apply_model(plateau_models_expr)
+    return form.apply(plateau_models_expr, mu_expr)
 
 
 def coverage_correction_expr(
@@ -813,6 +899,21 @@ def coverage_correction_expr(
     )
 
 
+def _multiply(
+    expr: hl.expr.Expression, factor: hl.expr.NumericExpression
+) -> hl.expr.Expression:
+    """
+    Multiply a number, an array of them, or a struct of those by name, by ``factor``.
+
+    :param expr: Expression to multiply.
+    :param factor: Factor to multiply by.
+    :return: Expression of the same type as ``expr``.
+    """
+    if isinstance(expr, hl.expr.StructExpression):
+        return expr.annotate(**{name: _multiply(expr[name], factor) for name in expr})
+    return expr * factor
+
+
 def apply_models(
     mu_expr: hl.expr.Float64Expression,
     plateau_models_expr: Union[hl.expr.ArrayExpression, hl.expr.StructExpression],
@@ -826,6 +927,7 @@ def apply_models(
     high_cov_definition: int = COVERAGE_CUTOFF,
     log10_coverage: bool = True,
     max_coverage_correction: Optional[float] = None,
+    plateau_model_form: Optional[PlateauModelForms] = None,
 ) -> hl.expr.StructExpression:
     """
     Apply calibration models to compute expected variant counts.
@@ -846,10 +948,10 @@ def apply_models(
         aggregated expected counts.
 
     :param mu_expr: Mutation rate expression.
-    :param plateau_models_expr: Single plateau model, linear (array of [intercept,
-        slope]) or exponential (struct of ``c``, ``c0``, and ``k``), or an array of
-        plateau models, as returned by ``build_models``. The form is read from the
-        type (see :func:`apply_plateau_models`).
+    :param plateau_models_expr: Single plateau model (such as [intercept, slope] for
+        a linear model) or an array of plateau models, as returned by
+        ``build_models``. Models of several forms are a struct of each form's models
+        by name (see :func:`apply_plateau_models`).
     :param possible_variants_expr: Possible variant counts to multiply the
         predicted proportion observed by.
     :param coverage_model: Coverage model as ``[intercept, slope]``, either a tuple of
@@ -869,6 +971,10 @@ def apply_models(
     :param max_coverage_correction: Optional upper bound on the coverage
         correction, passed to :func:`coverage_correction_expr`. Default is None (no
         bound).
+    :param plateau_model_form: Form of the plateau models, passed to
+        :func:`apply_plateau_models`. With several forms,
+        "predicted_proportion_observed" and "expected_variants" are structs by form
+        name. Default is None.
     :return: StructExpression with "mu", "predicted_proportion_observed",
         "expected_variants", and optionally "coverage_correction".
     """
@@ -892,11 +998,11 @@ def apply_models(
         )
 
     # Apply plateau models.
-    ppo_expr = apply_plateau_models(mu_expr, plateau_models_expr)
+    ppo_expr = apply_plateau_models(mu_expr, plateau_models_expr, plateau_model_form)
     apply_expr = hl.struct(
         mu=mu_expr * possible_variants_expr,
         predicted_proportion_observed=ppo_expr,
-        expected_variants=ppo_expr * possible_variants_expr,
+        expected_variants=_multiply(ppo_expr, possible_variants_expr),
     )
 
     # Get the coverage correction expression if a coverage model is provided.
@@ -910,7 +1016,7 @@ def apply_models(
         )
         apply_expr = apply_expr.annotate(
             mu=apply_expr.mu * cov_corr_expr,
-            expected_variants=apply_expr.expected_variants * cov_corr_expr,
+            expected_variants=_multiply(apply_expr.expected_variants, cov_corr_expr),
             coverage_correction=cov_corr_expr,
         )
 

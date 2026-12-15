@@ -1838,6 +1838,32 @@ class TestFitExponentialPlateauModel:
         assert fit_per_1e8["c0"] == pytest.approx(fit["c0"], rel=1e-6)
         assert fit_per_1e8["k"] == pytest.approx(fit["k"] * 1e-8, rel=1e-6)
 
+    def test_unweighted(self) -> None:
+        """
+        Test that the unweighted fit counts every point the same.
+
+        It matches the weighted fit of the same proportions observed with equal
+        possible counts, and differs from the weighted fit of the original counts.
+        """
+        rng = np.random.default_rng(0)
+        possible = rng.integers(100, 100_000, len(self.MU)).astype(np.float64)
+        c, c0, k = self.AUTOSOME_MODEL
+        observed = rng.binomial(
+            possible.astype(np.int64), 1 - c - c0 * np.exp(-k * self.MU)
+        ).astype(np.float64)
+
+        unweighted = _fit_exponential_plateau_model(
+            self.MU, possible, observed, weighted=False
+        )
+        equal = _fit_exponential_plateau_model(
+            self.MU, np.full_like(possible, 1000.0), 1000 * observed / possible
+        )
+        weighted = _fit_exponential_plateau_model(self.MU, possible, observed)
+
+        for param in ["c", "c0", "k"]:
+            assert unweighted[param] == pytest.approx(equal[param], rel=1e-6)
+        assert unweighted["k"] != pytest.approx(weighted["k"], rel=1e-3)
+
     def test_no_observed_variants(self) -> None:
         """Test that no observed variants give a model of 0 at every mu, as a line does."""
         fit = _fit_exponential_plateau_model(

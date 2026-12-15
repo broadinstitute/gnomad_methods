@@ -466,6 +466,7 @@ def _fit_exponential_plateau_model(
     mu: np.ndarray,
     possible_variants: np.ndarray,
     observed_variants: np.ndarray,
+    weighted: bool = True,
     starting_points: Tuple[
         Tuple[float, float, float], ...
     ] = _EXPONENTIAL_PLATEAU_STARTING_POINTS,
@@ -480,13 +481,16 @@ def _fit_exponential_plateau_model(
     with mean ``k * mu``, the probability that it arose at least once is
     ``1 - exp(-k * mu)``.
 
-    The fit maximizes the binomial log-likelihood of the observed counts, so each point
-    counts by its number of possible variants. The parameters are kept to
-    ``0 < c < 1``, ``0 <= c0 <= 1 - c``, and ``k > 0`` by fitting ``t`` in
-    ``c = expit(t[0])``, ``c0 = (1 - c) * sin(t[1]) ** 2``, and ``k = exp(t[2])``; the
-    sine reaches ``c0 = 1 - c``, a probability of 0 at a ``mu`` of 0. Nelder-Mead runs
-    from each starting point on ``mu`` divided by its mean over possible variants, so
-    the fit doesn't depend on the units of ``mu``, and the best fit is kept.
+    The fit maximizes the binomial log-likelihood of the observed counts. With
+    ``weighted``, that is the likelihood of all the possible variants, so each point
+    counts by its number of possible variants; otherwise each point's log-likelihood
+    is divided by its possible variants, so every point counts the same. The
+    parameters are kept to ``0 < c < 1``, ``0 <= c0 <= 1 - c``, and ``k > 0`` by
+    fitting ``t`` in ``c = expit(t[0])``, ``c0 = (1 - c) * sin(t[1]) ** 2``, and
+    ``k = exp(t[2])``; the sine reaches ``c0 = 1 - c``, a probability of 0 at a
+    ``mu`` of 0. Nelder-Mead runs from each starting point on ``mu`` divided by its
+    mean over possible variants, so the fit doesn't depend on the units of ``mu``,
+    and the best fit is kept.
 
     With no observed variants, the model is 0 at every ``mu``: ``c = 1``, ``c0 = 0``,
     and ``k = 0``, as a line fit to zeros is ``[0, 0]``.
@@ -496,6 +500,8 @@ def _fit_exponential_plateau_model(
         there), but some point with possible variants must have a positive rate.
     :param possible_variants: Number of possible variants of each point.
     :param observed_variants: Number of observed variants of each point.
+    :param weighted: Whether to weight each point by its possible variants. Default is
+        True.
     :param starting_points: Starting points as ``(c, c0 / (1 - c), k * mean_mu)``,
         where ``mean_mu`` is the mean of ``mu`` over possible variants. Default is
         ``_EXPONENTIAL_PLATEAU_STARTING_POINTS``.
@@ -525,14 +531,18 @@ def _fit_exponential_plateau_model(
     if mean_mu == 0:
         raise ValueError("mu must be positive at some point with possible variants.")
     x = mu / mean_mu
-    n_total = n.sum()
+    # Weighted, each point's log-likelihood counts in full, which gives the likelihood
+    # of all the possible variants. Unweighted, it's divided by the point's possible
+    # variants, so every point counts the same.
+    scale = np.ones_like(n) if weighted else 1 / np.maximum(n, 1)
+    total = (scale * n).sum()
 
     def _neg_log_likelihood(t: np.ndarray) -> float:
         """
-        Return the negative binomial log-likelihood per possible variant.
+        Return the mean negative binomial log-likelihood.
 
         :param t: Transformed parameters.
-        :return: Negative log-likelihood divided by the number of possible variants.
+        :return: Negative log-likelihood divided by the total weight of the points.
         """
         c = expit(t[0])
         c0_share = np.sin(t[1]) ** 2
@@ -542,7 +552,7 @@ def _fit_exponential_plateau_model(
         p = (1 - c) * ((1 - c0_share) - c0_share * np.expm1(-k * x))
         q = c + (1 - c) * c0_share * np.exp(-k * x)
         log_likelihood = xlogy(o, p) + xlogy(n - o, q)
-        return -log_likelihood.sum() / n_total
+        return -(scale * log_likelihood).sum() / total
 
     fits = []
     for c_start, c0_share_start, k_mean_mu_start in starting_points:

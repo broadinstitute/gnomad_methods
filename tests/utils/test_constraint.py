@@ -2399,26 +2399,24 @@ class TestFitExponentialPlateauModel:
             list(self.AUTOSOME_MODEL), rel=1e-3
         )
 
-    def test_start_past_the_float_range(self) -> None:
+    def test_overflow_gives_no_numpy_warnings(self) -> None:
         """
-        Test that a start whose ``k`` overflows gives no numpy warnings.
+        Test that a fit whose starts push ``k`` past the float range warns nothing.
 
-        The added start puts ``k * mu`` past the float range, and its simplex makes
-        ``k`` infinite, where ``k * mu`` is undefined at the mu of 0. numpy would print
-        overflow and invalid-value warnings about them on the driver. The best fit is
-        the one from the other starts.
+        Every point is saturated, including the one at a mu of 0, so the default
+        starts push ``k`` until ``k * mu`` overflows and is undefined at the mu of 0.
+        numpy would print hundreds of overflow and invalid-value warnings about them
+        on the driver. The fit still gives a proportion of 1 at every mu.
         """
-        counts = self._counts_with_mu_of_zero()
+        mu = [0.0, 1e-8, 2e-8]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            fit = _fit_exponential_plateau_model(
-                *counts,
-                starting_points=(
-                    _EXPONENTIAL_PLATEAU_STARTING_POINTS + ((0.02, 0.9, 1.5e308),)
-                ),
-            )
+            fit = _fit_exponential_plateau_model(mu, [10, 1000, 1000], [10, 1000, 1000])
 
-        assert fit == _fit_exponential_plateau_model(*counts)
+        for x in mu:
+            assert 1 - fit["c"] - fit["c0"] * math.exp(-fit["k"] * x) == pytest.approx(
+                1.0, abs=1e-6
+            )
 
     @pytest.mark.parametrize(
         "mu, possible, observed",

@@ -1552,6 +1552,61 @@ class TestGetConstraintGroupingExpr:
         assert result.modifier == "None"
 
 
+EXPONENTIAL_MODELS = {
+    "autosome_or_par": [(0.0332, 0.9632, 0.346e8), (0.08, 0.9, 0.2e8)],
+    "chrx_nonpar": [(0.0767, 0.9233, 0.211e8), (0.1, 0.85, 0.1e8)],
+}
+"""Exponential plateau model ``(c, c0, k)`` of each region and frequency entry."""
+
+
+def _exponential_ht() -> hl.Table:
+    """
+    Build a build_models input Table whose counts follow ``EXPONENTIAL_MODELS``.
+
+    Each region has 20 high coverage points, the methylation levels of one
+    substitution, each with its own mutation rate, and a low coverage point with
+    nothing observed, which the plateau models must leave out.
+    """
+    rows = []
+    for region, models in EXPONENTIAL_MODELS.items():
+        for level, mu in enumerate(np.geomspace(0.1e-8, 14e-8, 20)):
+            observed = [
+                round(1e6 * (1 - c - c0 * math.exp(-k * mu))) for c, c0, k in models
+            ]
+            rows.append((level, float(mu), region, 40, observed))
+        rows.append((0, 0.1e-8, region, 10, [0, 0]))
+
+    return hl.Table.parallelize(
+        [
+            {
+                "context": "ACA",
+                "ref": "C",
+                "alt": "T",
+                "methylation_level": level,
+                "mu_snp": mu,
+                "cpg": False,
+                "genomic_region": region,
+                "cov": cov,
+                "observed_variants": observed,
+                "possible_variants": 1_000_000,
+            }
+            for level, mu, region, cov, observed in rows
+        ],
+        hl.tstruct(
+            context=hl.tstr,
+            ref=hl.tstr,
+            alt=hl.tstr,
+            methylation_level=hl.tint32,
+            mu_snp=hl.tfloat64,
+            cpg=hl.tbool,
+            genomic_region=hl.tstr,
+            cov=hl.tint32,
+            observed_variants=hl.tarray(hl.tint64),
+            possible_variants=hl.tint64,
+        ),
+    )
+
+
 class TestBuildModels:
     """Test the build_models function."""
 
@@ -1626,60 +1681,6 @@ class TestBuildModels:
             _coverage_model(self.AUTOSOME_ROWS + chrx_rows)
         )
 
-    EXPONENTIAL_MODELS = {
-        "autosome_or_par": [(0.0332, 0.9632, 0.346e8), (0.08, 0.9, 0.2e8)],
-        "chrx_nonpar": [(0.0767, 0.9233, 0.211e8), (0.1, 0.85, 0.1e8)],
-    }
-    """Exponential plateau model ``(c, c0, k)`` of each region and frequency entry."""
-
-    @classmethod
-    def _exponential_ht(cls) -> hl.Table:
-        """
-        Build a build_models input Table whose counts follow ``EXPONENTIAL_MODELS``.
-
-        Each region has 20 high coverage points, the methylation levels of one
-        substitution, each with its own mutation rate, and a low coverage point with
-        nothing observed, which the plateau models must leave out.
-        """
-        rows = []
-        for region, models in cls.EXPONENTIAL_MODELS.items():
-            for level, mu in enumerate(np.geomspace(0.1e-8, 14e-8, 20)):
-                observed = [
-                    round(1e6 * (1 - c - c0 * math.exp(-k * mu))) for c, c0, k in models
-                ]
-                rows.append((level, float(mu), region, 40, observed))
-            rows.append((0, 0.1e-8, region, 10, [0, 0]))
-
-        return hl.Table.parallelize(
-            [
-                {
-                    "context": "ACA",
-                    "ref": "C",
-                    "alt": "T",
-                    "methylation_level": level,
-                    "mu_snp": mu,
-                    "cpg": False,
-                    "genomic_region": region,
-                    "cov": cov,
-                    "observed_variants": observed,
-                    "possible_variants": 1_000_000,
-                }
-                for level, mu, region, cov, observed in rows
-            ],
-            hl.tstruct(
-                context=hl.tstr,
-                ref=hl.tstr,
-                alt=hl.tstr,
-                methylation_level=hl.tint32,
-                mu_snp=hl.tfloat64,
-                cpg=hl.tbool,
-                genomic_region=hl.tstr,
-                cov=hl.tint32,
-                observed_variants=hl.tarray(hl.tint64),
-                possible_variants=hl.tint64,
-            ),
-        )
-
     def test_exponential_plateau_models(self) -> None:
         """
         Test the exponential plateau model of each model group and frequency entry.
@@ -1688,7 +1689,7 @@ class TestBuildModels:
         non-CpG sites, and each region and entry has its own parameters, so a model
         fit to the wrong points fails.
         """
-        ht = self._exponential_ht()
+        ht = _exponential_ht()
         model_group_expr = hl.struct(
             high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
             model_group=hl.struct(genomic_region=ht.genomic_region),
@@ -1706,11 +1707,9 @@ class TestBuildModels:
             hl.tarray(hl.tstruct(c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64)),
         )
         models = hl.eval(plateau_models)
-        assert {group.genomic_region for group in models} == set(
-            self.EXPONENTIAL_MODELS
-        )
+        assert {group.genomic_region for group in models} == set(EXPONENTIAL_MODELS)
         for group, group_models in models.items():
-            expected = self.EXPONENTIAL_MODELS[group.genomic_region]
+            expected = EXPONENTIAL_MODELS[group.genomic_region]
             assert len(group_models) == len(expected)
             for model, (c, c0, k) in zip(group_models, expected):
                 assert [model.c, model.c0, model.k] == pytest.approx(
@@ -1732,7 +1731,7 @@ class TestBuildModels:
         ]
         rows = []
         expected = {}
-        for region, models in self.EXPONENTIAL_MODELS.items():
+        for region, models in EXPONENTIAL_MODELS.items():
             observed = [
                 np.round(entry_possible * (1 - c - c0 * np.exp(-k * mu))).astype(
                     np.int64
@@ -1800,7 +1799,7 @@ class TestBuildModels:
         ``hl.agg.linreg`` skips such a point for the lines; the exponential fit would
         otherwise raise on it.
         """
-        ht = self._exponential_ht()
+        ht = _exponential_ht()
         missing_ht = hl.Table.parallelize(
             [
                 {
@@ -1849,7 +1848,7 @@ class TestBuildModels:
             "_fit_exponential_plateau_model",
             lambda *args, **kwargs: {"c": 0.1, "c0": 0.5, "k": 1.0, "converged": False},
         )
-        ht = self._exponential_ht()
+        ht = _exponential_ht()
         with caplog.at_level(logging.WARNING, logger="constraint_utils"):
             _, plateau_models = build_models(
                 ht,
@@ -1865,7 +1864,7 @@ class TestBuildModels:
 
         warnings = [m for m in caplog.messages if "didn't converge" in m]
         assert len(warnings) == 4
-        for region in self.EXPONENTIAL_MODELS:
+        for region in EXPONENTIAL_MODELS:
             for entry in range(2):
                 assert any(
                     region in m and f"frequency entry {entry}" in m for m in warnings
@@ -1884,7 +1883,7 @@ class TestBuildModels:
         to the wrong entry fails. The points have unequal possible counts, so the
         default unweighted line and the line weighted by possible counts differ.
         """
-        ht = self._exponential_ht()
+        ht = _exponential_ht()
         # Scale each point's counts by its methylation level + 1, keeping its
         # proportion observed.
         scale = ht.methylation_level + 1
@@ -1907,7 +1906,7 @@ class TestBuildModels:
         mu = np.geomspace(0.1e-8, 14e-8, 20)
         possible = 1e6 * np.arange(1, 21)
         for group, group_models in hl.eval(plateau_models).items():
-            expected = self.EXPONENTIAL_MODELS[group.genomic_region]
+            expected = EXPONENTIAL_MODELS[group.genomic_region]
             assert len(group_models) == len(expected)
             for model, (c, c0, k) in zip(group_models, expected):
                 proportion = np.round(1e6 * (1 - c - c0 * np.exp(-k * mu))) / 1e6
@@ -2240,7 +2239,7 @@ class TestPlateauModelForms:
         plateau_model_form: Any,
     ) -> Tuple[hl.Table, hl.expr.Expression]:
         """Build the plateau models of each region of ``_exponential_ht``."""
-        ht = TestBuildModels._exponential_ht()
+        ht = _exponential_ht()
         model_group_expr = hl.struct(
             high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
             model_group=hl.struct(genomic_region=ht.genomic_region),
@@ -2273,7 +2272,7 @@ class TestPlateauModelForms:
         models = hl.eval(plateau_models)
 
         high = ht.filter(ht.cov >= 30).collect()
-        for region in TestBuildModels.EXPONENTIAL_MODELS:
+        for region in EXPONENTIAL_MODELS:
             points = [row for row in high if row.genomic_region == region]
             for entry, model in enumerate(models[hl.Struct(genomic_region=region)]):
                 rate = sum(row.observed_variants[entry] for row in points) / sum(

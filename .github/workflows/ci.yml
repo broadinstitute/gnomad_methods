@@ -124,12 +124,6 @@ jobs:
           git commit --allow-empty -m "Update docs"
 
           git push --force origin gh-pages
-
-          # Restore the original working tree by checking out the
-          # commit that triggered the workflow.
-          # This restores requirements.txt so that @actions/cache
-          # can use it for determining the cache key.
-          git checkout ${GITHUB_SHA}
   gnomad_qc:
     name: gnomad_qc checks
     runs-on: ubuntu-latest

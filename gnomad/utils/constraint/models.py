@@ -54,8 +54,12 @@ class PlateauModelForm(NamedTuple):
     :ivar weighted: Whether to weight each point by its possible variants when
         building the models. Default is False.
     :ivar model_group_fields: Fields of the model group to fit one model per. Default
-        is None, which uses all of them. Each point is still a context in one full
-        model group, so a context in several of the merged groups is several points.
+        is None, which uses all of them. Ignored when ``build_plateau_models`` has no
+        model group. Each point is still a context in one full model group, so a
+        context in several of the merged groups is several points: for a weighted
+        fit that's the same as pooling its counts, but unweighted (as for the
+        default lines), each counts as a full point, unlike narrowing
+        ``model_group_expr``.
     """
 
     model_type: hl.HailType
@@ -268,9 +272,10 @@ def build_models(
     :return: Tuple of (coverage model, plateau models). The coverage model is an
         ``[intercept, slope]`` ArrayNumericExpression, or None when
         ``skip_coverage_model`` is True; it is the same for every plateau model form.
-        The plateau models are a DictExpression of each model group's model, or an
-        array of them, one per frequency entry, when the counts are arrays. With
-        several forms, they are a struct of each form's models by name.
+        The plateau models are a DictExpression of each model group's model, which is
+        an array of models, one per frequency entry, when the counts are arrays. A form
+        with ``model_group_fields`` is keyed by those fields only. With several forms,
+        they are a struct of each form's models by name.
     """
     several_forms = isinstance(plateau_model_form, (list, dict))
     if several_forms and not plateau_model_form:
@@ -552,7 +557,8 @@ def _fit_exponential_plateau_model(
 
     :param mu: Mutation rate of each point, e.g. each context, substitution, and
         methylation level. A rate of 0 is allowed (the model gives ``1 - c - c0``
-        there), but some point with possible variants must have a positive rate.
+        there), but when anything is observed, some point with possible variants must
+        have a positive rate.
     :param possible_variants: Number of possible variants of each point.
     :param observed_variants: Number of observed variants of each point.
     :param weighted: Whether to weight each point by its possible variants. Default is
@@ -790,7 +796,9 @@ def get_plateau_model_form(
     :param weighted: Whether to weight each point of the plateau models by its
         possible variants. Default is None, which keeps the form's ``weighted``.
     :param model_group_fields: Field, or fields, of the model group to fit one model
-        per. Default is None, which keeps the form's ``model_group_fields``.
+        per. Default is None, which keeps the form's ``model_group_fields``. To fit one
+        model per full model group again, pass all of the model group's fields, in
+        its order.
     :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren't changed.
     """
     if plateau_model_form is None:

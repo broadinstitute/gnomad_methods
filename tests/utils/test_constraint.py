@@ -2546,7 +2546,9 @@ class TestPlateauModelForms:
         Test that several forms are built in one pass and applied side by side.
 
         Each form's models match building that form alone, and ``apply_models`` gives
-        each form's predicted proportion observed and expected variants by name.
+        each form's predicted proportion observed and expected variants by name, with
+        the coverage correction of a low coverage site applied to each form's
+        expected variants.
         """
         forms = ["linear", "exponential"]
         _, plateau_models = self._build(forms)
@@ -2561,18 +2563,28 @@ class TestPlateauModelForms:
                 hl.float64(1e-8),
                 hl.struct(**{form: plateau_models[form][group] for form in models}),
                 hl.int64(1000),
+                coverage_model=(0.5, 0.01),
+                coverage_expr=hl.int32(10),
                 cpg_expr=hl.bool(False),
-                coverage_expr=hl.int32(40),
+                log10_coverage=False,
             )
         )
-        exponential = models["exponential"][group][0]
-        ppo = 1 - exponential.c - exponential.c0 * math.exp(-exponential.k * 1e-8)
-        assert applied.expected_variants.exponential[0] == pytest.approx(1000 * ppo)
-        intercept, slope = models["linear"][group][0]
-        assert applied.predicted_proportion_observed.linear[0] == pytest.approx(
-            intercept + slope * 1e-8
-        )
-        assert set(models) == set(PLATEAU_MODEL_FORMS)
+
+        # Coverage 10 is low coverage, where the coverage model gives 0.5 + 0.01 * 10.
+        assert applied.coverage_correction == pytest.approx(0.6)
+        exponential_ppo = [
+            1 - model.c - model.c0 * math.exp(-model.k * 1e-8)
+            for model in models["exponential"][group]
+        ]
+        linear_ppo = [
+            intercept + slope * 1e-8 for intercept, slope in models["linear"][group]
+        ]
+        for form, ppo in [("exponential", exponential_ppo), ("linear", linear_ppo)]:
+            assert applied.predicted_proportion_observed[form] == pytest.approx(ppo)
+            assert applied.expected_variants[form] == pytest.approx(
+                [1000 * 0.6 * p for p in ppo]
+            )
+        assert set(models) == set(forms)
 
 
 class TestCalibrationModelGroupExpr:

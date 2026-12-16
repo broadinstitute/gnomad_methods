@@ -1993,6 +1993,13 @@ class TestBuildModels:
         with pytest.raises(ValueError, match="Unknown plateau model form"):
             build_models(ht, ht.cov, plateau_model_form="quadratic")
 
+    @pytest.mark.parametrize("plateau_model_form", [[], {}])
+    def test_no_plateau_model_forms(self, plateau_model_form: Any) -> None:
+        """Test that an empty list or dict of forms raises a clear error, not Hail's."""
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError, match="at least one form"):
+            build_models(ht, ht.cov, plateau_model_form=plateau_model_form)
+
     @staticmethod
     def _noisy_ht() -> Tuple[hl.Table, np.ndarray, np.ndarray, np.ndarray]:
         """

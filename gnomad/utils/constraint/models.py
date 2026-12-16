@@ -273,6 +273,8 @@ def build_models(
         several forms, they are a struct of each form's models by name.
     """
     several_forms = isinstance(plateau_model_form, (list, dict))
+    if several_forms and not plateau_model_form:
+        raise ValueError("plateau_model_form must have at least one form.")
     if isinstance(plateau_model_form, list):
         plateau_model_form = {name: name for name in plateau_model_form}
     elif not several_forms:

@@ -7,10 +7,10 @@ on:
 permissions:
   contents: read
 jobs:
-  # Build and test without publishing rights, so dependency and test code never
-  # runs with id-token or contents write access.
+  # Build before anything else is installed, so dependency and test code cannot
+  # change the files that get published.
   build:
-    name: Build and test
+    name: Build distributions
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -32,6 +32,31 @@ jobs:
             echo "Tag version (${tag_version}) does not match package version (${package_version})"
             exit 1
           fi
+      - name: Setup Python 3.11
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
+        with:
+          python-version: 3.11
+      - name: Install build tools
+        run: |
+          pip install --upgrade setuptools
+          pip install wheel
+      - name: Create distributions
+        run: python setup.py sdist bdist_wheel
+      - name: Upload distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+  # Test without publishing rights, so dependency and test code never runs with
+  # id-token or contents write access.
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
+        with:
+          persist-credentials: false
       - name: Setup Python 3.11
         uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
         with:
@@ -63,16 +88,9 @@ jobs:
         run: ./lint
       - name: Run tests
         run: python -m pytest
-      - name: Create distributions
-        run: python setup.py sdist bdist_wheel
-      - name: Upload distributions
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: dist
-          path: dist/
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-latest
     # Protected environment; PyPI's Trusted Publisher is bound to it.
     environment:

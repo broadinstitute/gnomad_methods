@@ -126,6 +126,9 @@ https://packaging.python.org/guides/distributing-packages-using-setuptools/#pack
 
 ### Manually publishing a release
 
+Use this only when the "Publish to PyPI" workflow cannot be used. It skips that workflow's version check, lint, tests and approval step.
+No upload token is kept for it: a maintainer of the `gnomad` project on PyPI has to create one for the release and delete it afterwards.
+
 - Install tools.
 
   ```

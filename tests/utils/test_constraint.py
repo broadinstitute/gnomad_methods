@@ -1882,6 +1882,56 @@ class TestBuildModels:
         assert len(warnings) == 2
         assert all("chrx_nonpar" in m for m in warnings)
 
+        # Applied, the missing models give chrX missing expected variants.
+        model_type = hl.tarray(PLATEAU_MODEL_FORMS["exponential"].model_type)
+        expected = {
+            region: hl.eval(
+                apply_models(
+                    hl.float64(1e-8),
+                    hl.literal(models[hl.Struct(genomic_region=region)], model_type),
+                    hl.int64(1000),
+                    coverage_expr=hl.int32(40),
+                    cpg_expr=hl.bool(False),
+                ).expected_variants
+            )
+            for region in EXPONENTIAL_MODELS
+        }
+        assert expected["chrx_nonpar"] == [None, None]
+        assert None not in expected["autosome_or_par"]
+
+    def test_exponential_with_no_points_and_scalar_counts(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test a group with no points when the counts are scalars, one model per group.
+
+        chrX gets a single missing model, and its warning names the group alone, with
+        no frequency entry.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS + [("chrx_nonpar", 40, 7)])
+        ht = ht.annotate(
+            mu_snp=hl.or_missing(ht.genomic_region != "chrx_nonpar", ht.mu_snp)
+        )
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            models = hl.eval(plateau_models)
+
+        assert models[hl.Struct(genomic_region="chrx_nonpar")] is None
+        assert models[hl.Struct(genomic_region="autosome_or_par")] is not None
+        messages = [m for m in caplog.messages if "no points to fit" in m]
+        assert len(messages) == 1
+        assert "chrx_nonpar" in messages[0]
+        assert "frequency entry" not in messages[0]
+
     def test_exponential_not_converged_warning(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

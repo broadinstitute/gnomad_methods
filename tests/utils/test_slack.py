@@ -49,7 +49,7 @@ class TestGetDirectMessageChannel:
     def test_member_id(self, make_client: Callable) -> None:
         """Test that a member ID resolves to that user, not a display-name match."""
         # U2's display name is set to U1's member ID.
-        client = make_client([[_member("U1", "alice"), _member("U2", "U1")]])
+        client = make_client([[_member("U1", "alice")], [_member("U2", "U1")]])
         assert client._get_direct_message_channel("@U1") == "D-U1"
 
     def test_unique_display_name_across_pages(self, make_client: Callable) -> None:

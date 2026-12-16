@@ -647,18 +647,30 @@ def _fit_exponential_plateau_model(
 
 def _fit_exponential_plateau_points(
     points: List[hl.Struct], weighted: bool = True, label: str = "a model group"
-) -> hl.Struct:
+) -> Optional[hl.Struct]:
     """
     Fit the exponential plateau model to the points collected for one model.
+
+    With no points, for example when every point of a frequency entry has a missing
+    value, the model is missing, as ``hl.agg.linreg`` gives for the lines, and a
+    warning names it.
 
     :param points: Structs of the ``mu``, ``observed``, and ``possible`` variants of
         each point, as the exponential form's ``agg`` collects them.
     :param weighted: Whether to weight each point by its possible variants. Default is
         True.
-    :param label: Model group and frequency entry of the model, for the warning when
-        the fit doesn't converge. Default is "a model group".
-    :return: Struct of ``c``, ``c0``, and ``k``.
+    :param label: Model group and frequency entry of the model, for the warnings.
+        Default is "a model group".
+    :return: Struct of ``c``, ``c0``, and ``k``, or None when there are no points.
     """
+    if not points:
+        logger.warning(
+            "The exponential plateau model of %s has no points to fit, so it is"
+            " missing.",
+            label,
+        )
+        return None
+
     fit = _fit_exponential_plateau_model(
         [point.mu for point in points],
         [point.possible for point in points],

@@ -1838,6 +1838,48 @@ class TestBuildModels:
 
         assert _models(ht.union(missing_ht)) == _models(ht)
 
+    def test_exponential_with_no_points(self, caplog: pytest.LogCaptureFixture) -> None:
+        """
+        Test that a group with no points to fit gets a missing model, as the lines do.
+
+        Every chrX point has a missing mutation rate, so its models were the model of
+        nothing observed (``c = 1``), which gave expected counts of 0. The other
+        region's models are still fit.
+        """
+        ht = _exponential_ht()
+        ht = ht.annotate(
+            mu_snp=hl.or_missing(ht.genomic_region != "chrx_nonpar", ht.mu_snp)
+        )
+
+        def _models(form: str) -> Dict[hl.Struct, Any]:
+            """Return the plateau models of ``form`` of each region of ``ht``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form=form,
+            )
+            return hl.eval(plateau_models)
+
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            models = _models("exponential")
+
+        chrx = hl.Struct(genomic_region="chrx_nonpar")
+        assert models[chrx] == [None, None]
+        assert _models("linear")[chrx] == [None, None]
+        for model, (c, c0, k) in zip(
+            models[hl.Struct(genomic_region="autosome_or_par")],
+            EXPONENTIAL_MODELS["autosome_or_par"],
+        ):
+            assert [model.c, model.c0, model.k] == pytest.approx([c, c0, k], rel=1e-3)
+        warnings = [m for m in caplog.messages if "no points to fit" in m]
+        assert len(warnings) == 2
+        assert all("chrx_nonpar" in m for m in warnings)
+
     def test_exponential_not_converged_warning(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

@@ -47,9 +47,10 @@ class PlateauModelForm(NamedTuple):
         variants, and possible variants expressions and the ``weighted`` flag.
     :ivar apply: Function of a model and a mutation rate expression that returns the
         predicted proportion observed.
-    :ivar fit: Function of the result of ``agg``, the ``weighted`` flag, and a label
-        naming the model group and frequency entry (for its messages) that returns
-        the model, for a form fit on the driver. Default is None.
+    :ivar fit: Function that returns the model, for a form fit on the driver. It gets
+        the evaluated value of ``agg`` for one model group and frequency entry, the
+        ``weighted`` flag, and a label naming the model group and frequency entry
+        (for its messages). Default is None.
     :ivar weighted: Whether to weight each point by its possible variants when
         building the models. Default is False.
     :ivar model_group_fields: Fields of the model group to fit one model per. Default
@@ -450,7 +451,7 @@ def build_plateau_models(
     When ``model_group_expr`` or ``cpg_expr`` is provided, the result is a
     ``DictExpression`` keyed by the grouping struct, or by its ``model_group_fields``
     of ``plateau_model_form`` when the form sets them. Otherwise the result is the
-    regression beta directly.
+    model directly, or for a form with a ``fit``, the data ``build_models`` fits.
 
     :param mu_snp_expr: Mutation rate expression.
     :param observed_variants_expr: Observed variant counts (scalar or array).
@@ -523,7 +524,7 @@ def _fit_exponential_plateau_model(
     ] = _EXPONENTIAL_PLATEAU_STARTING_POINTS,
 ) -> Dict[str, Any]:
     """
-    Fit the exponential plateau model to the observed and possible counts of each mutation rate.
+    Fit the exponential plateau model to observed and possible variant counts.
 
     The model gives the probability that a possible variant of mutation rate ``mu`` is
     observed as ``1 - c - c0 * exp(-k * mu)``. It rises with ``mu`` and levels off at

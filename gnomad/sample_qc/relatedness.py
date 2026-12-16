@@ -1218,6 +1218,11 @@ def filter_to_consistent_sibling_pairs(
         This also drops the sibling pairs of a duplicate/twin pair that has another
         sibling, since twins can't be differentiated from duplicates.
 
+        The result depends on which samples are in ``sib_ht``. Remove pairs with a
+        sample outside the dataset being analyzed before calling this. Otherwise
+        that sample (for example one that failed sample QC) can count as an extra
+        sibling and a real pair is dropped.
+
     :param sib_ht: Table of sibling pairs with sample IDs in ``{i_col}.s`` and
         ``{j_col}.s``.
     :param i_col: Column with the first sample of each pair. Default is "i".

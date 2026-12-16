@@ -450,6 +450,8 @@ class TestFilterToConsistentSiblingPairs:
             # Siblings A, B, C plus D paired only with C: only A-B have the
             # same other siblings.
             ([("A", "B"), ("A", "C"), ("B", "C"), ("C", "D")], {("A", "B")}),
+            # A and B each have one other sibling, but not the same one.
+            ([("A", "B"), ("A", "C"), ("B", "D")], set()),
         ],
     )
     def test_filter(

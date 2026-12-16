@@ -2678,6 +2678,25 @@ class TestApplyPlateauModels:
             [2.0, 2.0]
         )
 
+    def test_custom_form_of_integer_models(self) -> None:
+        """
+        Test that a form whose models are integer lines applies to its own models.
+
+        Lines of other numeric types are cast to float64 only when the form is found
+        by type or is the form of float64 lines, so the cast doesn't change a form's
+        own model type.
+        """
+        integer_lines = PlateauModelForm(
+            model_type=hl.tarray(hl.tint32),
+            agg=lambda mu, observed, possible, weighted: hl.agg.take(hl.int32(0), 2),
+            apply=lambda model, mu: model[0] + model[1] * mu,
+        )
+        models = hl.literal([3, 1], hl.tarray(hl.tint32))
+
+        result = hl.eval(apply_plateau_models(hl.float64(0.5), models, integer_lines))
+
+        assert result == pytest.approx(3.5)
+
     def test_single_exponential_model(self) -> None:
         """Test that a struct of c, c0, and k gives 1 - c - c0 * exp(-k * mu)."""
         result = hl.eval(
@@ -2716,6 +2735,7 @@ class TestApplyPlateauModels:
             (hl.Struct(c=0.1, c0=0.8, k=5e7), "linear"),
             ([hl.Struct(c=0.1, c0=0.8, k=5e7)], "linear"),
             ([0.1, 2.0], "exponential"),
+            ([1, 2], "exponential"),
         ],
     )
     def test_models_of_another_form(

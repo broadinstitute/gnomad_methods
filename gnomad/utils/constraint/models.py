@@ -912,22 +912,30 @@ def apply_plateau_models(
             }
         )
 
-    # Apply lines of integers or float32, such as hl.array([0, 1]), as lines of float64,
-    # as before the plateau model forms.
-    other_numeric_types = (hl.tint32, hl.tint64, hl.tfloat32)
-    element_type = (
-        model_type.element_type if isinstance(model_type, hl.tarray) else None
+    form = (
+        None
+        if plateau_model_form is None
+        else _get_plateau_model_form(plateau_model_form)
     )
-    if element_type in other_numeric_types:
-        plateau_models_expr = plateau_models_expr.map(hl.float64)
-    elif (
-        isinstance(element_type, hl.tarray)
-        and element_type.element_type in other_numeric_types
-    ):
-        plateau_models_expr = plateau_models_expr.map(lambda x: x.map(hl.float64))
-    model_type = plateau_models_expr.dtype
+    # Apply lines of integers or float32, such as hl.array([0, 1]), as lines of float64,
+    # as before the plateau model forms, unless the form passed has a model type of its
+    # own.
+    if form is None or form.model_type == hl.tarray(hl.tfloat64):
+        other_numeric_types = (hl.tint32, hl.tint64, hl.tfloat32)
+        element_type = (
+            model_type.element_type if isinstance(model_type, hl.tarray) else None
+        )
+        if element_type in other_numeric_types:
+            plateau_models_expr = plateau_models_expr.map(hl.float64)
+        elif (
+            isinstance(element_type, hl.tarray)
+            and element_type.element_type in other_numeric_types
+        ):
+            plateau_models_expr = plateau_models_expr.map(lambda x: x.map(hl.float64))
+        model_type = plateau_models_expr.dtype
 
-    form = _get_plateau_model_form(plateau_model_form, model_type)
+    if form is None:
+        form = _get_plateau_model_form(model_type=model_type)
     # Hail structs accept model[0] and model[1], so a model of another form could
     # otherwise be applied without an error.
     if model_type not in (form.model_type, hl.tarray(form.model_type)):

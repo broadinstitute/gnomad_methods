@@ -2551,13 +2551,26 @@ class TestPlateauModelForms:
         """
         Test that forms fit at different groupings are built in one pass.
 
-        The lines are fit per CpG status and region and the exponential models per
-        region, as in gnomad-constraint, and each form's models match building that
-        form alone at its own grouping.
+        The lines are fit per CpG status and region, weighted, and the exponential
+        models per region, unweighted, and each form's models match building that
+        form alone with its own grouping and weighting. The points have unequal
+        possible counts and perturbed proportions, so each form's weighted and
+        unweighted models differ.
         """
         ht = _exponential_ht()
-        ht = ht.annotate(cpg=ht.methylation_level >= 10)
+        scale = ht.methylation_level + 1
+        noise = 1 + 0.02 * (ht.methylation_level % 3 - 1)
+        ht = ht.annotate(
+            cpg=ht.methylation_level >= 10,
+            possible_variants=ht.possible_variants * scale,
+            observed_variants=ht.observed_variants.map(
+                lambda o: hl.int64(hl.floor(o * scale * noise))
+            ),
+        )
         by_cpg_and_region = hl.struct(cpg=ht.cpg, genomic_region=ht.genomic_region)
+        by_region = hl.struct(genomic_region=ht.genomic_region)
+        weighted_lines = get_plateau_model_form("linear", weighted=True)
+        unweighted_exponential = get_plateau_model_form("exponential", weighted=False)
 
         def _build(model_group_expr: hl.expr.StructExpression, form: Any) -> Any:
             """Return the plateau models of ``form`` built per ``model_group_expr``."""
@@ -2576,20 +2589,31 @@ class TestPlateauModelForms:
         models = _build(
             by_cpg_and_region,
             {
-                "linear": "linear",
+                "linear": weighted_lines,
                 "exponential": get_plateau_model_form(
-                    "exponential", model_group_fields=("genomic_region",)
+                    unweighted_exponential, model_group_fields=("genomic_region",)
                 ),
             },
         )
 
         assert len(models["linear"]) == 4
-        assert models["linear"] == _build(by_cpg_and_region, "linear")
+        assert models["linear"] == _build(by_cpg_and_region, weighted_lines)
         assert set(models["exponential"]) == {
             hl.Struct(genomic_region=region) for region in EXPONENTIAL_MODELS
         }
-        assert models["exponential"] == _build(
-            hl.struct(genomic_region=ht.genomic_region), "exponential"
+        assert models["exponential"] == _build(by_region, unweighted_exponential)
+
+        # The other weighting gives other models, so a form that lost its weighting
+        # in the pass would fail above.
+        group = hl.Struct(cpg=True, genomic_region="autosome_or_par")
+        unweighted_line = _build(by_cpg_and_region, "linear")[group][0]
+        assert models["linear"][group][0][1] != pytest.approx(
+            unweighted_line[1], rel=1e-3
+        )
+        region = hl.Struct(genomic_region="autosome_or_par")
+        weighted_exponential = _build(by_region, "exponential")[region][0]
+        assert models["exponential"][region][0].k != pytest.approx(
+            weighted_exponential.k, rel=1e-3
         )
 
     def test_get_plateau_models_for_group(self) -> None:

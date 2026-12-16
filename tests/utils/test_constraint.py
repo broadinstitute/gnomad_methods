@@ -2782,6 +2782,13 @@ class TestApplyPlateauModels:
             [2.0, 2.0]
         )
 
+    @pytest.mark.parametrize("plateau_model_form", [[], {}])
+    def test_no_plateau_model_forms(self, plateau_model_form: Any) -> None:
+        """Test that an empty list or dict of forms raises, as in ``build_models``."""
+        models = hl.literal(hl.Struct(linear=[0.1, 2.0]))
+        with pytest.raises(ValueError, match="at least one form"):
+            apply_plateau_models(hl.float64(0.5), models, plateau_model_form)
+
     def test_custom_form_of_integer_models(self) -> None:
         """
         Test that a form whose models are integer lines applies to its own models.

@@ -908,6 +908,8 @@ def apply_plateau_models(
     ):
         plateau_model_form = list(model_type)
     if isinstance(plateau_model_form, (list, dict)):
+        if not plateau_model_form:
+            raise ValueError("plateau_model_form must have at least one form.")
         if isinstance(plateau_model_form, list):
             plateau_model_form = {name: name for name in plateau_model_form}
         return hl.struct(

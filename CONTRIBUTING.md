@@ -5,7 +5,7 @@
 - Install development dependencies.
 
   ```
-  python3 -m pip install -r requirements-dev.txt
+  python3 -m pip install -r requirements-dev.txt -r requirements-test.txt
   ```
 
 - Install [pre-commit](https://pre-commit.com/) hooks.

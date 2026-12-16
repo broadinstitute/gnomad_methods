@@ -73,7 +73,7 @@ win you haven't measured.
 ## Development Commands
 
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt   # setup
+pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt   # setup
 python3 -m pre_commit install                             # install hooks
 
 black gnomad tests                  # format
@@ -95,8 +95,9 @@ Formatting config lives in `pyproject.toml`, `.pydocstylerc`, `.pylintrc`, and
 Adding a new third-party library is a change to the package's install
 requirements, and every consuming repo inherits it. Before introducing one,
 check that it is compatible with the versions already pinned in
-`requirements.txt` (and `requirements-dev.txt` for test-only libraries) — the
-Hail, pandas, and numpy pins are the ones that usually conflict. If a new
+`requirements.txt` (and `requirements-dev.txt` for dev tools or
+`requirements-test.txt` for test-only libraries) — the Hail, pandas, and numpy
+pins are the ones that usually conflict. If a new
 library needs a pin loosened or bumped, **make that dependency update part of
 the same pull request**, and say so in the PR description so reviewers know the
 install surface changed.

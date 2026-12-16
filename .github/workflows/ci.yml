@@ -38,6 +38,7 @@ jobs:
           pip install wheel
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
+          pip install -r requirements-test.txt
           # Pinned, checksum-verified copy of the script broad.io/install-gcs-connector serves.
           curl -sSfL -o "$RUNNER_TEMP/install_gcs_connector.py" https://raw.githubusercontent.com/broadinstitute/install-gcs-connector/88d450d72213b68ebe9b6b544ff6fb4f12b0ff20/install_gcs_connector.py
           echo "20593962e93122fa12cf4c3f1a413acd2b18c659642a9c4d9b93cd1a12789e76  $RUNNER_TEMP/install_gcs_connector.py" | sha256sum -c -

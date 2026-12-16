@@ -31,6 +31,7 @@ from gnomad.utils.constraint import (
     coverage_correction_expr,
     get_all_gen_anc_lengths,
     get_constraint_grouping_expr,
+    get_plateau_model_form,
     oe_confidence_interval,
     rank_and_assign_bins,
     rank_array_element_metrics,
@@ -1558,6 +1559,9 @@ EXPONENTIAL_MODELS = {
 }
 """Exponential plateau model ``(c, c0, k)`` of each region and frequency entry."""
 
+WEIGHTED_LINEAR = get_plateau_model_form("linear", weighted=True)
+"""Linear plateau model form weighted by possible variants."""
+
 
 def _exponential_ht() -> hl.Table:
     """
@@ -1947,14 +1951,15 @@ class TestBuildModels:
         with pytest.raises(ValueError, match="Unknown plateau model form"):
             build_models(ht, ht.cov, plateau_model_form="quadratic")
 
-    @pytest.mark.parametrize("weighted", [False, True])
-    def test_weighted_exponential_plateau_models(self, weighted: bool) -> None:
+    @staticmethod
+    def _noisy_ht() -> Tuple[hl.Table, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Test that ``weighted`` reaches the exponential fit.
+        Build a build_models input Table of noisy counts with unequal possible counts.
 
-        The points have unequal possible counts and noisy observed counts, so the
-        weighted and unweighted fits differ, and each must match the fit of the same
-        points with the same ``weighted``.
+        The weighted and unweighted models of these points differ, for both forms.
+
+        :return: The Table, and the mutation rates, possible counts, and observed
+            counts of its points.
         """
         rng = np.random.default_rng(0)
         mu = np.geomspace(0.1e-8, 14e-8, 15)
@@ -1987,6 +1992,20 @@ class TestBuildModels:
                 possible_variants=hl.tint64,
             ),
         )
+        return ht, mu, possible, observed
+
+    @pytest.mark.parametrize("weighted", [None, False, True])
+    def test_weighted_exponential_plateau_models(
+        self, weighted: Optional[bool]
+    ) -> None:
+        """
+        Test that ``weighted`` reaches the exponential fit, which is weighted by default.
+
+        The points have unequal possible counts and noisy observed counts, so the
+        weighted and unweighted fits differ, and each must match the fit of the same
+        points with the same weighting. None keeps the exponential form's weighting.
+        """
+        ht, mu, possible, observed = self._noisy_ht()
         _, plateau_models = build_models(
             ht,
             ht.cov,
@@ -1996,14 +2015,77 @@ class TestBuildModels:
         )
 
         (model,) = hl.eval(plateau_models).values()
-        fit = _fit_exponential_plateau_model(mu, possible, observed, weighted=weighted)
+        is_weighted = True if weighted is None else weighted
+        fit = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=is_weighted
+        )
         other = _fit_exponential_plateau_model(
-            mu, possible, observed, weighted=not weighted
+            mu, possible, observed, weighted=not is_weighted
         )
         assert [model.c, model.c0, model.k] == pytest.approx(
             [fit["c"], fit["c0"], fit["k"]], rel=1e-6
         )
         assert model.k != pytest.approx(other["k"], rel=1e-3)
+
+    @pytest.mark.parametrize(
+        "weighted, plateau_model_form, linear_weighted, exponential_weighted",
+        [
+            (None, ["linear", "exponential"], False, True),
+            (True, ["linear", "exponential"], True, True),
+            (False, ["linear", "exponential"], False, False),
+            (
+                None,
+                {"linear": WEIGHTED_LINEAR, "exponential": "exponential"},
+                True,
+                True,
+            ),
+            (
+                False,
+                {"linear": WEIGHTED_LINEAR, "exponential": "exponential"},
+                False,
+                False,
+            ),
+        ],
+    )
+    def test_weighting_of_several_forms(
+        self,
+        weighted: Optional[bool],
+        plateau_model_form: Any,
+        linear_weighted: bool,
+        exponential_weighted: bool,
+    ) -> None:
+        """
+        Test the weighting of each form when several are built in one pass.
+
+        ``weighted=None`` keeps each form's own weighting: the lines unweighted, the
+        exponential weighted, or a form's weighting changed by
+        ``get_plateau_model_form``. True or False applies to every form.
+        """
+        ht, mu, possible, observed = self._noisy_ht()
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=weighted,
+            skip_coverage_model=True,
+            plateau_model_form=plateau_model_form,
+        )
+        models = hl.eval(plateau_models)
+
+        (line,) = models["linear"].values()
+        slope, intercept = np.polyfit(
+            mu,
+            observed / possible,
+            1,
+            w=np.sqrt(possible) if linear_weighted else None,
+        )
+        assert line == pytest.approx([intercept, slope], rel=1e-6)
+        (exponential,) = models["exponential"].values()
+        fit = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=exponential_weighted
+        )
+        assert [exponential.c, exponential.c0, exponential.k] == pytest.approx(
+            [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+        )
 
 
 class TestFitExponentialPlateauModel:
@@ -2252,6 +2334,29 @@ class TestPlateauModelForms:
             plateau_model_form=plateau_model_form,
         )
         return ht, plateau_models
+
+    def test_get_plateau_model_form(self) -> None:
+        """
+        Test that ``get_plateau_model_form`` changes only the form it returns.
+
+        The forms in ``PLATEAU_MODEL_FORMS`` keep their weighting: the lines
+        unweighted, and the exponential weighted.
+        """
+        weighted_linear = get_plateau_model_form("linear", weighted=True)
+        unweighted_exponential = get_plateau_model_form(
+            PLATEAU_MODEL_FORMS["exponential"], weighted=False
+        )
+
+        assert weighted_linear == PLATEAU_MODEL_FORMS["linear"]._replace(weighted=True)
+        assert unweighted_exponential == PLATEAU_MODEL_FORMS["exponential"]._replace(
+            weighted=False
+        )
+        assert not PLATEAU_MODEL_FORMS["linear"].weighted
+        assert PLATEAU_MODEL_FORMS["exponential"].weighted
+        assert (
+            get_plateau_model_form("exponential") == PLATEAU_MODEL_FORMS["exponential"]
+        )
+        assert get_plateau_model_form(weighted_linear) == weighted_linear
 
     def test_custom_form(self) -> None:
         """

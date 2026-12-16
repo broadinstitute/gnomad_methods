@@ -39,7 +39,8 @@ class PlateauModelForm(NamedTuple):
 
     ``build_plateau_models`` runs ``agg`` for each model group (and frequency entry).
     For a form that an aggregation can't fit, ``agg`` collects the data and
-    ``build_models`` calls ``fit`` on the driver to get each model.
+    ``build_models`` calls ``fit`` on the driver to get each model. Use
+    ``get_plateau_model_form`` to get a form with its weighting changed.
 
     :ivar model_type: Hail type of one model.
     :ivar agg: Aggregation that builds a model from the mutation rate, observed
@@ -49,6 +50,8 @@ class PlateauModelForm(NamedTuple):
     :ivar fit: Function of the result of ``agg``, the ``weighted`` flag, and a label
         naming the model group and frequency entry (for its messages) that returns
         the model, for a form fit on the driver. Default is None.
+    :ivar weighted: Whether to weight each point by its possible variants when
+        building the models. Default is False.
     """
 
     model_type: hl.HailType
@@ -57,6 +60,7 @@ class PlateauModelForm(NamedTuple):
         [hl.expr.Expression, hl.expr.Float64Expression], hl.expr.Float64Expression
     ]
     fit: Optional[Callable[[Any, bool, str], Any]] = None
+    weighted: bool = False
 
 
 PlateauModelForms = Union[
@@ -143,7 +147,7 @@ def calibration_model_group_expr(
 def build_models(
     ht: hl.Table,
     coverage_expr: hl.expr.Int32Expression,
-    weighted: bool = False,
+    weighted: Optional[bool] = None,
     keys: Tuple[str, ...] = (
         "context",
         "ref",
@@ -230,7 +234,9 @@ def build_models(
     :param ht: Input Table.
     :param coverage_expr: Expression that defines the coverage metric.
     :param weighted: Whether to weight each point of the plateau models by its
-        'possible_variants'. Default is False.
+        'possible_variants'. True or False applies to every form. Default is None,
+        which keeps each form's ``weighted``: the lines are unweighted and the
+        exponential models are weighted.
     :param keys: Annotations used to group observed and possible variant counts.
         Default is ("context", "ref", "alt", "methylation_level").
     :param model_group_expr: Expression with ``high_or_low_coverage`` and
@@ -266,7 +272,8 @@ def build_models(
     elif not several_forms:
         plateau_model_form = {"plateau": plateau_model_form}
     forms = {
-        name: _get_plateau_model_form(form) for name, form in plateau_model_form.items()
+        name: get_plateau_model_form(form, weighted=weighted)
+        for name, form in plateau_model_form.items()
     }
 
     if model_group_expr is None:
@@ -326,7 +333,6 @@ def build_models(
                         ht.observed_variants,
                         ht.possible_variants,
                         model_group_expr=ht.build_model.model_group,
-                        weighted=weighted,
                         plateau_model_form=form,
                     )
                     for name, form in forms.items()
@@ -386,7 +392,6 @@ def build_models(
                         local_models.plateau[name],
                         models.plateau[name].dtype.key_type,
                         form,
-                        weighted,
                         counts_are_arrays,
                     )
                     for name, form in driver_fits.items()
@@ -422,7 +427,7 @@ def build_plateau_models(
     mu_snp_expr: hl.expr.Float64Expression,
     observed_variants_expr: Union[hl.expr.ArrayExpression, hl.expr.Int64Expression],
     possible_variants_expr: Union[hl.expr.ArrayExpression, hl.expr.Int64Expression],
-    weighted: bool = False,
+    weighted: Optional[bool] = None,
     cpg_expr: Optional[hl.expr.BooleanExpression] = None,
     model_group_expr: Optional[hl.expr.StructExpression] = None,
     plateau_model_form: Union[str, PlateauModelForm] = "linear",
@@ -444,8 +449,9 @@ def build_plateau_models(
     :param mu_snp_expr: Mutation rate expression.
     :param observed_variants_expr: Observed variant counts (scalar or array).
     :param possible_variants_expr: Possible variant counts (scalar or array).
-    :param weighted: If True, weight each point by its possible variants
-        (``possible_variants_expr``). Default is False.
+    :param weighted: Whether to weight each point by its possible variants
+        (``possible_variants_expr``). Default is None, which keeps the ``weighted`` of
+        ``plateau_model_form``.
     :param cpg_expr: Boolean expression indicating CpG sites. When provided,
         adds a ``cpg`` field to the grouping struct.
     :param model_group_expr: Struct expression to group by in the aggregation.
@@ -456,7 +462,7 @@ def build_plateau_models(
     """
     obs_is_array = isinstance(observed_variants_expr, hl.expr.ArrayExpression)
     pos_is_array = isinstance(possible_variants_expr, hl.expr.ArrayExpression)
-    plateau_model_form = _get_plateau_model_form(plateau_model_form)
+    plateau_model_form = get_plateau_model_form(plateau_model_form, weighted=weighted)
 
     def _build_model(
         o: hl.expr.NumericExpression,
@@ -469,7 +475,7 @@ def build_plateau_models(
         :param p: Possible variant count expression.
         :return: Plateau model, or the data its fit needs.
         """
-        return plateau_model_form.agg(mu_snp_expr, o, p, weighted)
+        return plateau_model_form.agg(mu_snp_expr, o, p, plateau_model_form.weighted)
 
     if obs_is_array and pos_is_array:
         agg_expr = hl.agg.array_agg(
@@ -675,16 +681,21 @@ PLATEAU_MODEL_FORMS = {
         ),
         apply=lambda model, mu: 1 - model.c - model.c0 * hl.exp(-model.k * mu),
         fit=_fit_exponential_plateau_points,
+        weighted=True,
     ),
 }
 """
 Plateau model forms by name.
 
 - "linear": ``[intercept, slope]`` of a linear regression of the proportion observed
-  on the mutation rate.
+  on the mutation rate, unweighted.
 - "exponential": struct of ``c``, ``c0``, and ``k`` of ``1 - c - c0 * exp(-k * mu)``,
   fit by binomial maximum likelihood (see ``_fit_exponential_plateau_model``). It
-  levels off at ``1 - c`` at high mutation rates, where a line keeps rising.
+  levels off at ``1 - c`` at high mutation rates, where a line keeps rising. It is
+  weighted: the likelihood of all the possible variants, so each point counts by its
+  possible variants.
+
+``get_plateau_model_form`` gives a form with its weighting changed.
 """
 
 
@@ -724,11 +735,32 @@ def _get_plateau_model_form(
     return forms[0]
 
 
+def get_plateau_model_form(
+    plateau_model_form: Union[str, PlateauModelForm],
+    weighted: Optional[bool] = None,
+) -> PlateauModelForm:
+    """
+    Return a plateau model form, optionally with its weighting changed.
+
+    For example, ``get_plateau_model_form("linear", weighted=True)`` gives lines
+    weighted by their possible variants. Forms with different weighting can be built
+    in the same pass by ``build_models``.
+
+    :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.
+    :param weighted: Whether to weight each point of the plateau models by its
+        possible variants. Default is None, which keeps the form's ``weighted``.
+    :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren't changed.
+    """
+    form = _get_plateau_model_form(plateau_model_form)
+    if weighted is not None:
+        form = form._replace(weighted=weighted)
+    return form
+
+
 def _fit_plateau_models(
     data: Dict[hl.Struct, Any],
     key_type: hl.HailType,
     plateau_model_form: PlateauModelForm,
-    weighted: bool,
     counts_are_arrays: bool,
 ) -> hl.expr.DictExpression:
     """
@@ -737,12 +769,13 @@ def _fit_plateau_models(
     :param data: What the form's ``agg`` collected for each model group, or a list of
         it, one per frequency entry, when ``counts_are_arrays``.
     :param key_type: Type of the model groups.
-    :param plateau_model_form: Form of the plateau models.
-    :param weighted: Whether to weight each point by its possible variants.
+    :param plateau_model_form: Form of the plateau models. Its ``weighted`` is passed
+        to its ``fit``.
     :param counts_are_arrays: Whether there is a model per frequency entry.
     :return: DictExpression of the models by model group.
     """
     fit = plateau_model_form.fit
+    weighted = plateau_model_form.weighted
     models = {
         group: (
             [

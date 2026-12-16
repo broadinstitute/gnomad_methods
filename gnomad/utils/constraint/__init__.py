@@ -76,6 +76,7 @@ from gnomad.utils.constraint.models import (
     build_plateau_models,
     calibration_model_group_expr,
     coverage_correction_expr,
+    get_plateau_model_form,
 )
 from gnomad.utils.constraint.ranking import (
     annotate_bins_by_threshold,
@@ -130,6 +131,7 @@ __all__ = [
     "PLATEAU_MODEL_FORMS",
     "PlateauModelForm",
     "PlateauModelForms",
+    "get_plateau_model_form",
     "build_models",
     "build_plateau_models",
     "build_coverage_model",

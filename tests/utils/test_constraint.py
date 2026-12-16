@@ -1921,6 +1921,42 @@ class TestBuildModels:
             c=0.1, c0=0.5, k=1.0
         )
 
+    def test_not_converged_warning_names_the_form(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that with several forms, each fit's warning names its form.
+
+        A weighted and an unweighted exponential form are fit in one pass, so the
+        model group and frequency entry alone wouldn't say which fit it was.
+        """
+        monkeypatch.setattr(
+            constraint_models,
+            "_fit_exponential_plateau_model",
+            lambda *args, **kwargs: {"c": 0.1, "c0": 0.5, "k": 1.0, "converged": False},
+        )
+        ht = _exponential_ht()
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form={
+                    "weighted": "exponential",
+                    "unweighted": get_plateau_model_form("exponential", weighted=False),
+                },
+            )
+
+        messages = [m for m in caplog.messages if "didn't converge" in m]
+        assert len(messages) == 8
+        for name in ("weighted", "unweighted"):
+            prefix = f"The exponential plateau model of form {name!r}, "
+            assert sum(m.startswith(prefix) for m in messages) == 4
+
     @pytest.mark.parametrize("weighted", [False, True])
     def test_linear_plateau_models(self, weighted: bool) -> None:
         """

@@ -401,6 +401,7 @@ def build_models(
                         models.plateau[name].dtype.key_type,
                         form,
                         counts_are_arrays,
+                        form_name=name if several_forms else None,
                     )
                     for name, form in driver_fits.items()
                 }
@@ -808,6 +809,7 @@ def _fit_plateau_models(
     key_type: hl.HailType,
     plateau_model_form: PlateauModelForm,
     counts_are_arrays: bool,
+    form_name: Optional[str] = None,
 ) -> hl.expr.DictExpression:
     """
     Fit each model group's plateau model, or one per frequency entry, on the driver.
@@ -818,18 +820,21 @@ def _fit_plateau_models(
     :param plateau_model_form: Form of the plateau models. Its ``weighted`` is passed
         to its ``fit``.
     :param counts_are_arrays: Whether there is a model per frequency entry.
+    :param form_name: Name of the form, to start the label its fit's messages get
+        with when several forms are built. Default is None.
     :return: DictExpression of the models by model group.
     """
     fit = plateau_model_form.fit
     weighted = plateau_model_form.weighted
+    prefix = "" if form_name is None else f"form {form_name!r}, "
     models = {
         group: (
             [
-                fit(entry_data, weighted, f"{group}, frequency entry {entry}")
+                fit(entry_data, weighted, f"{prefix}{group}, frequency entry {entry}")
                 for entry, entry_data in enumerate(group_data)
             ]
             if counts_are_arrays
-            else fit(group_data, weighted, str(group))
+            else fit(group_data, weighted, f"{prefix}{group}")
         )
         for group, group_data in data.items()
     }

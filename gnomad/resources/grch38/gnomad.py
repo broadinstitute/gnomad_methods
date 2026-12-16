@@ -53,6 +53,9 @@ GENOME_AN_RELEASES = ["4.1"]
 CURRENT_SV_RELEASE = "4.1"
 SV_RELEASES = ["4.1"]
 
+CURRENT_DE_NOVO_RELEASE = "4.1"
+DE_NOVO_RELEASES = ["4.1"]
+
 CONSTRAINT_RELEASES = ["4.0", "4.1", "4.1.1", "4.1.2"]
 CONSTRAINT_MUTATION_RATE_RELEASES = ["4.1.1"]
 
@@ -454,6 +457,16 @@ def _public_browser_variant_ht_path(version: str) -> str:
     :return: Path to browser variant Table.
     """
     return f"gs://gnomad-public-requester-pays/release/{version}/ht/browser/gnomad.browser.v{version}.sites.ht"
+
+
+def _public_de_novo_ht_path(version: str) -> str:
+    """
+    Get public exome de novo table path.
+
+    :param version: One of the de novo release versions of gnomAD on GRCh38.
+    :return: Path to the high-quality coding de novo Table.
+    """
+    return f"gs://gnomad-public-requester-pays/release/{version}/ht/exomes/gnomad.exomes.v{version}.de_novo.high_quality_coding.ht"
 
 
 def _public_browser_gene_ht_path() -> str:
@@ -920,3 +933,18 @@ def browser_gene() -> GnomadPublicTableResource:
     :return: Browser gene Table.
     """
     return GnomadPublicTableResource(path=_public_browser_gene_ht_path())
+
+
+def de_novo() -> VersionedTableResource:
+    """
+    Retrieve the high-quality coding de novo variants called in gnomAD exome trios.
+
+    :return: Exome de novo VersionedTableResource.
+    """
+    return VersionedTableResource(
+        CURRENT_DE_NOVO_RELEASE,
+        {
+            release: GnomadPublicTableResource(path=_public_de_novo_ht_path(release))
+            for release in DE_NOVO_RELEASES
+        },
+    )

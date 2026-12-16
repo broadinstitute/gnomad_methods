@@ -67,6 +67,22 @@ class TestBrowserVariant:
         _assert_default_version_available(gnomad.browser_variant())
 
 
+class TestDeNovo:
+    """Tests for de_novo."""
+
+    def test_default_version_available(self) -> None:
+        """Test that the resource builds and its default is a known version."""
+        _assert_default_version_available(gnomad.de_novo())
+
+    def test_path(self) -> None:
+        """Test that v4.1 points at the released de novo Table, whatever the source."""
+        path = gnomad.de_novo().versions["4.1"].path
+        assert path.endswith(
+            "/release/4.1/ht/exomes/"
+            "gnomad.exomes.v4.1.de_novo.high_quality_coding.ht"
+        )
+
+
 class TestSvSitesVcfPath:
     """Tests for sv_sites_vcf_path."""
 

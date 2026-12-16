@@ -2393,6 +2393,23 @@ class TestApplyPlateauModels:
 
         assert result == pytest.approx([1.1, 0.5])
 
+    @pytest.mark.parametrize("element_type", [hl.tint32, hl.tint64, hl.tfloat32])
+    def test_lines_of_other_numeric_types(self, element_type: hl.HailType) -> None:
+        """
+        Test that lines of integers or float32 are applied as lines.
+
+        They were applied before there were plateau model forms, and the form
+        found by type is for lines of float64.
+        """
+        single = hl.literal([1, 2], hl.tarray(element_type))
+        several = hl.literal([[1, 2], [0, 4]], hl.tarray(hl.tarray(element_type)))
+        mu = hl.float64(0.5)
+
+        assert hl.eval(apply_plateau_models(mu, single)) == pytest.approx(2.0)
+        assert hl.eval(apply_plateau_models(mu, several, "linear")) == pytest.approx(
+            [2.0, 2.0]
+        )
+
     def test_single_exponential_model(self) -> None:
         """Test that a struct of c, c0, and k gives 1 - c - c0 * exp(-k * mu)."""
         result = hl.eval(

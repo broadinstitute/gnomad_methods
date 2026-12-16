@@ -793,6 +793,8 @@ def get_plateau_model_form(
         per. Default is None, which keeps the form's ``model_group_fields``.
     :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren't changed.
     """
+    if plateau_model_form is None:
+        raise ValueError("plateau_model_form is required.")
     form = _get_plateau_model_form(plateau_model_form)
     if weighted is not None:
         form = form._replace(weighted=weighted)

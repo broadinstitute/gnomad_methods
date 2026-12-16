@@ -2038,6 +2038,19 @@ class TestBuildModels:
         with pytest.raises(ValueError, match="at least one form"):
             build_models(ht, ht.cov, plateau_model_form=plateau_model_form)
 
+    def test_plateau_model_form_of_none(self) -> None:
+        """
+        Test that a form of None raises a clear error.
+
+        It would otherwise go on to the lookup by model type and say it can't tell the
+        form of models of type None.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError, match="plateau_model_form is required"):
+            build_models(ht, ht.cov, plateau_model_form=None)
+        with pytest.raises(ValueError, match="plateau_model_form is required"):
+            get_plateau_model_form(None)
+
     @staticmethod
     def _noisy_ht() -> Tuple[hl.Table, np.ndarray, np.ndarray, np.ndarray]:
         """

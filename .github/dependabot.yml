@@ -1,5 +1,8 @@
-#  - Disables non-security update PRs (by setting pull requests limit to 0)
+#  - Disables non-security update PRs for pip (by setting pull requests limit to 0)
 #  - Schedules security update PRs weekly
+#  - Opens one grouped PR a month for GitHub Actions. The actions are pinned to
+#    commit SHAs, and Dependabot raises no security alerts for SHA pins, so
+#    version updates are the only way their fixes arrive.
 
 version: 2
 updates:
@@ -13,5 +16,8 @@ updates:
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
-      interval: 'weekly'
-    open-pull-requests-limit: 0
+      interval: 'monthly'
+    groups:
+      actions:
+        patterns:
+          - '*'

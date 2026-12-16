@@ -2454,6 +2454,21 @@ class TestPlateauModelForms:
             hl.struct(genomic_region=ht.genomic_region), "exponential"
         )
 
+    def test_model_types_differ(self) -> None:
+        """
+        Test that no two forms in PLATEAU_MODEL_FORMS share a model type.
+
+        Models applied without their form, such as saved models, are matched to a
+        form by their type, so a shared type would make applying them raise.
+        """
+        model_types = [
+            str(model_type)
+            for form in PLATEAU_MODEL_FORMS.values()
+            for model_type in (form.model_type, hl.tarray(form.model_type))
+        ]
+
+        assert len(set(model_types)) == len(model_types)
+
     def test_custom_form(self) -> None:
         """
         Test that a form not in PLATEAU_MODEL_FORMS can be built and applied.

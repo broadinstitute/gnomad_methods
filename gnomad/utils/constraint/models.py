@@ -718,6 +718,10 @@ Plateau model forms by name.
   possible variants.
 
 ``get_plateau_model_form`` gives a form with its weighting or grouping changed.
+
+Models applied without their form, such as saved models, are matched to a form here by
+their type, so each form's model type, and an array of it, must differ from every
+other form's.
 """
 
 

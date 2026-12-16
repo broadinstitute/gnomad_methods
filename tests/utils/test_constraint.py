@@ -1685,9 +1685,9 @@ class TestBuildModels:
         """
         Test the exponential plateau model of each model group and frequency entry.
 
-        The model groups are the regions without ``cpg``, as for one model of CpG and
-        non-CpG sites, and each region and entry has its own parameters, so a model
-        fit to the wrong points fails.
+        The model groups are the regions without ``cpg``, so CpG and non-CpG sites
+        share a model, as in gnomad-constraint, and each region and entry has its own
+        parameters, so a model fit to the wrong points fails.
         """
         ht = _exponential_ht()
         model_group_expr = hl.struct(
@@ -1722,7 +1722,7 @@ class TestBuildModels:
 
         Each frequency entry has its own possible counts, unequal across points (rising
         for one entry and falling for the other), so a fit given another entry's
-        possible counts, or one that ignores ``weighted``, fails.
+        possible counts fails.
         """
         mu = np.geomspace(0.1e-8, 14e-8, 20)
         possible = [

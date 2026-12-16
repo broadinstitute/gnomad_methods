@@ -949,6 +949,48 @@ def apply_plateau_models(
     return form.apply(plateau_models_expr, mu_expr)
 
 
+def get_plateau_models_for_group(
+    plateau_models_expr: Union[hl.expr.DictExpression, hl.expr.StructExpression],
+    model_group_expr: hl.expr.StructExpression,
+) -> hl.expr.Expression:
+    """
+    Look up a model group's plateau models, for ``apply_models``.
+
+    Each form's models are keyed by the fields of the model group they were fit per
+    (all of them, or the form's ``model_group_fields``), so those fields of
+    ``model_group_expr`` are selected before the lookup. A model group with no models
+    raises an error rather than giving missing expected counts.
+
+    :param plateau_models_expr: Plateau models as ``build_models`` returns them: a
+        DictExpression by model group, or a struct of them by form name.
+    :param model_group_expr: Model group, with every field the models are keyed by.
+    :return: The model group's models, or a struct of each form's by name.
+    """
+    if isinstance(plateau_models_expr, hl.expr.StructExpression):
+        return hl.struct(
+            **{
+                name: get_plateau_models_for_group(
+                    plateau_models_expr[name], model_group_expr
+                )
+                for name in plateau_models_expr
+            }
+        )
+
+    key_fields = list(plateau_models_expr.dtype.key_type)
+    missing_fields = [f for f in key_fields if f not in model_group_expr]
+    if missing_fields:
+        raise ValueError(
+            f"The plateau models are keyed by {key_fields}, but the model group has no"
+            f" {missing_fields}."
+        )
+    key = model_group_expr.select(*key_fields)
+    return (
+        hl.case()
+        .when(plateau_models_expr.contains(key), plateau_models_expr[key])
+        .or_error(hl.format("No plateau model for model group %s", key))
+    )
+
+
 def coverage_correction_expr(
     coverage_expr: hl.Float64Expression,
     coverage_model: Union[Tuple[float, float], hl.expr.ArrayNumericExpression],
@@ -1071,9 +1113,10 @@ def apply_models(
 
     :param mu_expr: Mutation rate expression.
     :param plateau_models_expr: Single plateau model (such as [intercept, slope] for
-        a linear model) or an array of plateau models, as returned by
-        ``build_models``. Models of several forms are a struct of each form's models
-        by name (see :func:`apply_plateau_models`).
+        a linear model) or an array of plateau models, one model group's models from
+        ``build_models`` (see :func:`get_plateau_models_for_group`). Models of several
+        forms are a struct of each form's models by name (see
+        :func:`apply_plateau_models`).
     :param possible_variants_expr: Possible variant counts to multiply the
         predicted proportion observed by.
     :param coverage_model: Coverage model as ``[intercept, slope]``, either a tuple of

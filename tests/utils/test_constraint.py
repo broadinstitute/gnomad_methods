@@ -33,6 +33,7 @@ from gnomad.utils.constraint import (
     get_all_gen_anc_lengths,
     get_constraint_grouping_expr,
     get_plateau_model_form,
+    get_plateau_models_for_group,
     oe_confidence_interval,
     rank_and_assign_bins,
     rank_array_element_metrics,
@@ -2493,6 +2494,73 @@ class TestPlateauModelForms:
         assert models["exponential"] == _build(
             hl.struct(genomic_region=ht.genomic_region), "exponential"
         )
+
+    def test_get_plateau_models_for_group(self) -> None:
+        """
+        Test looking up and applying one site's models of forms at different groupings.
+
+        The lines are keyed by CpG status and region and the exponential models by
+        region, so the lookup selects each form's own fields from the full model
+        group. A group with no model, or a model group without one of the key fields,
+        raises.
+        """
+        ht = _exponential_ht()
+        ht = ht.annotate(cpg=ht.methylation_level >= 10)
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=hl.struct(
+                high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                model_group=hl.struct(cpg=ht.cpg, genomic_region=ht.genomic_region),
+            ),
+            skip_coverage_model=True,
+            plateau_model_form={
+                "linear": "linear",
+                "exponential": get_plateau_model_form(
+                    "exponential", model_group_fields=("genomic_region",)
+                ),
+            },
+        )
+        models = hl.eval(plateau_models)
+        group = hl.Struct(cpg=True, genomic_region="chrx_nonpar")
+        site_models_expr = get_plateau_models_for_group(
+            plateau_models, hl.literal(group)
+        )
+
+        site_models = hl.eval(site_models_expr)
+        assert site_models.linear == models["linear"][group]
+        assert (
+            site_models.exponential == models["exponential"][
+                hl.Struct(genomic_region="chrx_nonpar")
+            ]
+        )
+        applied = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                site_models_expr,
+                hl.int64(1000),
+                coverage_expr=hl.int32(40),
+                cpg_expr=hl.bool(True),
+            )
+        )
+        for entry, (exponential, (intercept, slope)) in enumerate(
+            zip(site_models.exponential, site_models.linear)
+        ):
+            ppo = 1 - exponential.c - exponential.c0 * math.exp(-exponential.k * 1e-8)
+            assert applied.expected_variants.exponential[entry] == pytest.approx(
+                1000 * ppo
+            )
+            assert applied.expected_variants.linear[entry] == pytest.approx(
+                1000 * (intercept + slope * 1e-8)
+            )
+
+        absent = hl.Struct(cpg=True, genomic_region="chry_nonpar")
+        with pytest.raises(Exception, match="No plateau model for model group"):
+            hl.eval(get_plateau_models_for_group(plateau_models, hl.literal(absent)))
+        with pytest.raises(ValueError, match="cpg"):
+            get_plateau_models_for_group(
+                plateau_models, hl.literal(hl.Struct(genomic_region="chrx_nonpar"))
+            )
 
     def test_model_types_differ(self) -> None:
         """

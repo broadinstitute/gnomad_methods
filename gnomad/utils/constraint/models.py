@@ -834,6 +834,13 @@ def apply_plateau_models(
         )
 
     form = _get_plateau_model_form(plateau_model_form, model_type)
+    # Hail structs accept model[0] and model[1], so a model of another form could
+    # otherwise be applied without an error.
+    if model_type not in (form.model_type, hl.tarray(form.model_type)):
+        raise ValueError(
+            f"The plateau models are of type {model_type}, but the models of the given"
+            f" plateau model form are of type {form.model_type}."
+        )
     if model_type == hl.tarray(form.model_type):
         return plateau_models_expr.map(lambda model: form.apply(model, mu_expr))
 

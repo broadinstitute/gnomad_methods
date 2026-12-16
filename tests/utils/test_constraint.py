@@ -2425,6 +2425,28 @@ class TestApplyPlateauModels:
         with pytest.raises(ValueError):
             apply_plateau_models(hl.float64(0.5), hl.literal(plateau_models))
 
+    @pytest.mark.parametrize(
+        "plateau_models, plateau_model_form",
+        [
+            (hl.Struct(c=0.1, c0=0.8, k=5e7), "linear"),
+            ([hl.Struct(c=0.1, c0=0.8, k=5e7)], "linear"),
+            ([0.1, 2.0], "exponential"),
+        ],
+    )
+    def test_models_of_another_form(
+        self, plateau_models: Any, plateau_model_form: str
+    ) -> None:
+        """
+        Test that models of another form than the one passed raise.
+
+        Hail structs accept ``model[0]`` and ``model[1]``, so exponential models
+        applied as lines would otherwise give ``c + c0 * mu``.
+        """
+        with pytest.raises(ValueError, match="models of the given plateau model form"):
+            apply_plateau_models(
+                hl.float64(2e-8), hl.literal(plateau_models), plateau_model_form
+            )
+
 
 class TestCoverageCorrectionExpr:
     """Test the coverage_correction_expr function."""

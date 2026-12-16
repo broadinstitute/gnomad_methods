@@ -602,15 +602,19 @@ def _fit_exponential_plateau_model(
         :param t: Transformed parameters.
         :return: Negative log-likelihood divided by the total weight of the points.
         """
-        c = expit(t[0])
-        c0_share = np.sin(t[1]) ** 2
-        k = np.exp(t[2])
-        # The probability observed, with expm1 so it stays exact when k * x is small,
-        # and its complement computed directly.
-        p = (1 - c) * ((1 - c0_share) - c0_share * np.expm1(-k * x))
-        q = c + (1 - c) * c0_share * np.exp(-k * x)
-        log_likelihood = xlogy(o, p) + xlogy(n - o, q)
-        return -(scale * log_likelihood).sum() / total
+        # On degenerate counts a start can push k so far that k * x overflows, and
+        # with k infinite, k * x is undefined at a mu of 0. Such fits are worse than
+        # the best one, so leave out numpy's warnings about them.
+        with np.errstate(over="ignore", invalid="ignore"):
+            c = expit(t[0])
+            c0_share = np.sin(t[1]) ** 2
+            k = np.exp(t[2])
+            # The probability observed, with expm1 so it stays exact when k * x is
+            # small, and its complement computed directly.
+            p = (1 - c) * ((1 - c0_share) - c0_share * np.expm1(-k * x))
+            q = c + (1 - c) * c0_share * np.exp(-k * x)
+            log_likelihood = xlogy(o, p) + xlogy(n - o, q)
+            return -(scale * log_likelihood).sum() / total
 
     fits = []
     for c_start, c0_share_start, k_mean_mu_start in starting_points:

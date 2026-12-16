@@ -2,6 +2,7 @@
 
 import logging
 import math
+import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 import hail as hl
@@ -2324,6 +2325,16 @@ class TestFitExponentialPlateauModel:
 
         assert fit == {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
 
+    @classmethod
+    def _counts_with_mu_of_zero(cls) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(mu, possible, observed)`` of ``AUTOSOME_MODEL`` and a mu of 0."""
+        c, c0, k = cls.AUTOSOME_MODEL
+        return (
+            np.append(cls.MU, 0.0),
+            np.append(cls.POSSIBLE, 200_000.0),
+            np.append(cls._observed(c, c0, k), round(200_000 * (1 - c - c0))),
+        )
+
     def test_mutation_rate_of_zero(self) -> None:
         """
         Test that a point with a mu of 0 is fit, where the model is ``1 - c - c0``.
@@ -2331,14 +2342,33 @@ class TestFitExponentialPlateauModel:
         A group with nothing observed in the mutation rate calculation gets a mu of 0,
         as can happen with the mutation rates of a small region.
         """
-        c, c0, k = self.AUTOSOME_MODEL
-        mu = np.append(self.MU, 0.0)
-        possible = np.append(self.POSSIBLE, 200_000.0)
-        observed = np.append(self._observed(c, c0, k), round(200_000 * (1 - c - c0)))
-        fit = _fit_exponential_plateau_model(mu, possible, observed)
+        fit = _fit_exponential_plateau_model(*self._counts_with_mu_of_zero())
 
         assert fit["converged"]
-        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx([c, c0, k], rel=1e-3)
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            list(self.AUTOSOME_MODEL), rel=1e-3
+        )
+
+    def test_start_past_the_float_range(self) -> None:
+        """
+        Test that a start whose ``k`` overflows gives no numpy warnings.
+
+        The added start puts ``k * mu`` past the float range, and its simplex makes
+        ``k`` infinite, where ``k * mu`` is undefined at the mu of 0. numpy would print
+        overflow and invalid-value warnings about them on the driver. The best fit is
+        the one from the other starts.
+        """
+        counts = self._counts_with_mu_of_zero()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fit = _fit_exponential_plateau_model(
+                *counts,
+                starting_points=(
+                    _EXPONENTIAL_PLATEAU_STARTING_POINTS + ((0.02, 0.9, 1.5e308),)
+                ),
+            )
+
+        assert fit == _fit_exponential_plateau_model(*counts)
 
     @pytest.mark.parametrize(
         "mu, possible, observed",

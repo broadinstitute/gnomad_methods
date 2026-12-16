@@ -17,3 +17,6 @@ statsmodels # Test-only: tests/utils/test_regional_mutation_rate.py checks fits 
 pandas<3
 python-dateutil<3
 wrapt<2
+# pylint and black only set a lower bound on these two; Hail and typer need newer versions.
+dill>=0.4.0,<0.5
+click>=8.2.1

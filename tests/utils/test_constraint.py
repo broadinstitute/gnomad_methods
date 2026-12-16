@@ -2358,6 +2358,60 @@ class TestPlateauModelForms:
         )
         assert get_plateau_model_form(weighted_linear) == weighted_linear
 
+        by_region = get_plateau_model_form(
+            "exponential", model_group_fields=["genomic_region"]
+        )
+        assert by_region.model_group_fields == ("genomic_region",)
+        assert get_plateau_model_form(by_region, weighted=False) == by_region._replace(
+            weighted=False
+        )
+        assert PLATEAU_MODEL_FORMS["exponential"].model_group_fields is None
+
+    def test_forms_at_different_groupings(self) -> None:
+        """
+        Test that forms fit at different groupings are built in one pass.
+
+        The lines are fit per CpG status and region and the exponential models per
+        region, as in gnomad-constraint, and each form's models match building that
+        form alone at its own grouping.
+        """
+        ht = _exponential_ht()
+        ht = ht.annotate(cpg=ht.methylation_level >= 10)
+        by_cpg_and_region = hl.struct(cpg=ht.cpg, genomic_region=ht.genomic_region)
+
+        def _build(model_group_expr: hl.expr.StructExpression, form: Any) -> Any:
+            """Return the plateau models of ``form`` built per ``model_group_expr``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=model_group_expr,
+                ),
+                skip_coverage_model=True,
+                plateau_model_form=form,
+            )
+            return hl.eval(plateau_models)
+
+        models = _build(
+            by_cpg_and_region,
+            {
+                "linear": "linear",
+                "exponential": get_plateau_model_form(
+                    "exponential", model_group_fields=("genomic_region",)
+                ),
+            },
+        )
+
+        assert len(models["linear"]) == 4
+        assert models["linear"] == _build(by_cpg_and_region, "linear")
+        assert set(models["exponential"]) == {
+            hl.Struct(genomic_region=region) for region in EXPONENTIAL_MODELS
+        }
+        assert models["exponential"] == _build(
+            hl.struct(genomic_region=ht.genomic_region), "exponential"
+        )
+
     def test_custom_form(self) -> None:
         """
         Test that a form not in PLATEAU_MODEL_FORMS can be built and applied.

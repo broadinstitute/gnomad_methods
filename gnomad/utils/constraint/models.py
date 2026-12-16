@@ -40,7 +40,7 @@ class PlateauModelForm(NamedTuple):
     ``build_plateau_models`` runs ``agg`` for each model group (and frequency entry).
     For a form that an aggregation can't fit, ``agg`` collects the data and
     ``build_models`` calls ``fit`` on the driver to get each model. Use
-    ``get_plateau_model_form`` to get a form with its weighting changed.
+    ``get_plateau_model_form`` to get a form with its weighting or grouping changed.
 
     :ivar model_type: Hail type of one model.
     :ivar agg: Aggregation that builds a model from the mutation rate, observed
@@ -52,6 +52,9 @@ class PlateauModelForm(NamedTuple):
         the model, for a form fit on the driver. Default is None.
     :ivar weighted: Whether to weight each point by its possible variants when
         building the models. Default is False.
+    :ivar model_group_fields: Fields of the model group to fit one model per. Default
+        is None, which uses all of them. Each point is still a context in one full
+        model group, so a context in several of the merged groups is several points.
     """
 
     model_type: hl.HailType
@@ -61,6 +64,7 @@ class PlateauModelForm(NamedTuple):
     ]
     fit: Optional[Callable[[Any, bool, str], Any]] = None
     weighted: bool = False
+    model_group_fields: Optional[Tuple[str, ...]] = None
 
 
 PlateauModelForms = Union[
@@ -190,7 +194,8 @@ def build_models(
     ``PLATEAU_MODEL_FORMS``). A form that an aggregation can't fit, such as
     "exponential", is fit on the driver, so ``build_models`` then evaluates the
     aggregation of ``ht`` when it is called. Several forms can be built in the same
-    pass, to compare or apply them side by side.
+    pass, to compare or apply them side by side, each with its own weighting and
+    grouping (see ``get_plateau_model_form``).
 
     This function also builds models (coverage models) to calibrate the proportion of
     expected variation at low coverage sites (sites below `high_cov_definition`).
@@ -443,7 +448,8 @@ def build_plateau_models(
     each element via ``hl.agg.array_agg``.
 
     When ``model_group_expr`` or ``cpg_expr`` is provided, the result is a
-    ``DictExpression`` keyed by the grouping struct. Otherwise the result is the
+    ``DictExpression`` keyed by the grouping struct, or by its ``model_group_fields``
+    of ``plateau_model_form`` when the form sets them. Otherwise the result is the
     regression beta directly.
 
     :param mu_snp_expr: Mutation rate expression.
@@ -499,6 +505,10 @@ def build_plateau_models(
     model_group_expr = model_group_expr or hl.struct()
     if cpg_expr is not None:
         model_group_expr = model_group_expr.annotate(cpg=cpg_expr)
+    if plateau_model_form.model_group_fields is not None:
+        model_group_expr = model_group_expr.select(
+            *plateau_model_form.model_group_fields
+        )
 
     return hl.agg.group_by(model_group_expr, agg_expr)
 
@@ -695,7 +705,7 @@ Plateau model forms by name.
   weighted: the likelihood of all the possible variants, so each point counts by its
   possible variants.
 
-``get_plateau_model_form`` gives a form with its weighting changed.
+``get_plateau_model_form`` gives a form with its weighting or grouping changed.
 """
 
 
@@ -738,22 +748,30 @@ def _get_plateau_model_form(
 def get_plateau_model_form(
     plateau_model_form: Union[str, PlateauModelForm],
     weighted: Optional[bool] = None,
+    model_group_fields: Optional[Tuple[str, ...]] = None,
 ) -> PlateauModelForm:
     """
-    Return a plateau model form, optionally with its weighting changed.
+    Return a plateau model form, optionally with its weighting or grouping changed.
 
     For example, ``get_plateau_model_form("linear", weighted=True)`` gives lines
-    weighted by their possible variants. Forms with different weighting can be built
-    in the same pass by ``build_models``.
+    weighted by their possible variants, and
+    ``get_plateau_model_form("exponential", model_group_fields=("genomic_region",))``
+    gives one exponential model per genomic region, whatever other fields the model
+    group has. Forms with different weighting or grouping can be built in the same
+    pass by ``build_models``.
 
     :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.
     :param weighted: Whether to weight each point of the plateau models by its
         possible variants. Default is None, which keeps the form's ``weighted``.
+    :param model_group_fields: Fields of the model group to fit one model per.
+        Default is None, which keeps the form's ``model_group_fields``.
     :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren't changed.
     """
     form = _get_plateau_model_form(plateau_model_form)
     if weighted is not None:
         form = form._replace(weighted=weighted)
+    if model_group_fields is not None:
+        form = form._replace(model_group_fields=tuple(model_group_fields))
     return form
 
 

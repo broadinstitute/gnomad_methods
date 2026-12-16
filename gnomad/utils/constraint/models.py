@@ -773,7 +773,7 @@ def _get_plateau_model_form(
 def get_plateau_model_form(
     plateau_model_form: Union[str, PlateauModelForm],
     weighted: Optional[bool] = None,
-    model_group_fields: Optional[Tuple[str, ...]] = None,
+    model_group_fields: Optional[Union[str, Tuple[str, ...]]] = None,
 ) -> PlateauModelForm:
     """
     Return a plateau model form, optionally with its weighting or grouping changed.
@@ -788,14 +788,17 @@ def get_plateau_model_form(
     :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.
     :param weighted: Whether to weight each point of the plateau models by its
         possible variants. Default is None, which keeps the form's ``weighted``.
-    :param model_group_fields: Fields of the model group to fit one model per.
-        Default is None, which keeps the form's ``model_group_fields``.
+    :param model_group_fields: Field, or fields, of the model group to fit one model
+        per. Default is None, which keeps the form's ``model_group_fields``.
     :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren't changed.
     """
     form = _get_plateau_model_form(plateau_model_form)
     if weighted is not None:
         form = form._replace(weighted=weighted)
     if model_group_fields is not None:
+        # A single field name, not the characters of its name.
+        if isinstance(model_group_fields, str):
+            model_group_fields = (model_group_fields,)
         form = form._replace(model_group_fields=tuple(model_group_fields))
     return form
 

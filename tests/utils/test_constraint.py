@@ -2441,6 +2441,9 @@ class TestPlateauModelForms:
             "exponential", model_group_fields=["genomic_region"]
         )
         assert by_region.model_group_fields == ("genomic_region",)
+        assert get_plateau_model_form(
+            "exponential", model_group_fields="genomic_region"
+        ).model_group_fields == ("genomic_region",)
         assert get_plateau_model_form(by_region, weighted=False) == by_region._replace(
             weighted=False
         )

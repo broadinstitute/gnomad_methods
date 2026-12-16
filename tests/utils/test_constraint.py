@@ -1878,9 +1878,9 @@ class TestBuildModels:
             EXPONENTIAL_MODELS["autosome_or_par"],
         ):
             assert [model.c, model.c0, model.k] == pytest.approx([c, c0, k], rel=1e-3)
-        warnings = [m for m in caplog.messages if "no points to fit" in m]
-        assert len(warnings) == 2
-        assert all("chrx_nonpar" in m for m in warnings)
+        messages = [m for m in caplog.messages if "no points to fit" in m]
+        assert len(messages) == 2
+        assert all("chrx_nonpar" in m for m in messages)
 
         # Applied, the missing models give chrX missing expected variants.
         model_type = hl.tarray(PLATEAU_MODEL_FORMS["exponential"].model_type)
@@ -1960,12 +1960,12 @@ class TestBuildModels:
             )
             models = hl.eval(plateau_models)
 
-        warnings = [m for m in caplog.messages if "didn't converge" in m]
-        assert len(warnings) == 4
+        messages = [m for m in caplog.messages if "didn't converge" in m]
+        assert len(messages) == 4
         for region in EXPONENTIAL_MODELS:
             for entry in range(2):
                 assert any(
-                    region in m and f"frequency entry {entry}" in m for m in warnings
+                    region in m and f"frequency entry {entry}" in m for m in messages
                 )
         assert models[hl.Struct(genomic_region="chrx_nonpar")][1] == hl.Struct(
             c=0.1, c0=0.5, k=1.0

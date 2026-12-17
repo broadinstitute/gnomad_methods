@@ -101,7 +101,8 @@ https://packaging.python.org/guides/distributing-packages-using-setuptools/#pack
   git push origin v<version>
   ```
 
-- When a `v<VERSION_NUMBER>` tag is pushed to GitHub, an Actions workflow will automatically publish the tagged code to PyPI.
+- When a `v<VERSION_NUMBER>` tag is pushed to GitHub, the "Publish to PyPI" Actions workflow builds and tests the tagged code, then waits for approval before publishing it to PyPI.
+  A reviewer for the `pypi` environment must approve the run from its page on the [Actions tab](https://github.com/broadinstitute/gnomad_methods/actions).
 
   New releases will automatically be posted in the #gnomad_notifications Slack channel (via the RSS Slack app).
 
@@ -124,16 +125,22 @@ https://packaging.python.org/guides/distributing-packages-using-setuptools/#pack
 
 ### Manually publishing a release
 
+Use this only when the "Publish to PyPI" workflow cannot be used. It skips that workflow's version check, lint, tests and approval step.
+No upload token is kept for it: a maintainer of the `gnomad` project on PyPI has to create one for the release and delete it afterwards.
+A manual upload has no attestations on PyPI and does not create the GitHub Release.
+
 - Install tools.
 
   ```
   python -m pip install --upgrade setuptools wheel twine
   ```
 
-- Remove any old builds.
+- Start from a fresh clone of the release tag. The build packages whatever is on disk, so an existing checkout can
+  add untracked files or modules left over from an earlier build.
 
   ```
-  rm -r ./dist
+  git clone --depth 1 --branch v<version> https://github.com/broadinstitute/gnomad_methods.git
+  cd gnomad_methods
   ```
 
 - Build [source distribution](https://packaging.python.org/guides/distributing-packages-using-setuptools/#source-distributions)

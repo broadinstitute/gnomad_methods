@@ -2622,8 +2622,9 @@ class TestPlateauModelForms:
 
         The lines are keyed by CpG status and region and the exponential models by
         region, so the lookup selects each form's own fields from the full model
-        group. A group with no model, or a model group without one of the key fields,
-        raises.
+        group. A missing model group gets missing models and expected variants, as
+        ``apply_models``' note says. A group with no model, or a model group without
+        one of the key fields, raises.
         """
         ht = _exponential_ht()
         ht = ht.annotate(cpg=ht.methylation_level >= 10)
@@ -2674,6 +2675,22 @@ class TestPlateauModelForms:
             assert applied.expected_variants.linear[entry] == pytest.approx(
                 1000 * (intercept + slope * 1e-8)
             )
+
+        no_group_models_expr = get_plateau_models_for_group(
+            plateau_models,
+            hl.missing(hl.tstruct(cpg=hl.tbool, genomic_region=hl.tstr)),
+        )
+        assert hl.eval(no_group_models_expr) == hl.Struct(linear=None, exponential=None)
+        no_group_expected = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                no_group_models_expr,
+                hl.int64(1000),
+                coverage_expr=hl.int32(40),
+                cpg_expr=hl.bool(True),
+            ).expected_variants
+        )
+        assert no_group_expected == hl.Struct(linear=None, exponential=None)
 
         absent = hl.Struct(cpg=True, genomic_region="chry_nonpar")
         with pytest.raises(Exception, match="No plateau model for model group"):

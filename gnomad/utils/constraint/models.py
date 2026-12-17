@@ -976,7 +976,9 @@ def get_plateau_models_for_group(
     Each form's models are keyed by the fields of the model group they were fit per
     (all of them, or the form's ``model_group_fields``), so those fields of
     ``model_group_expr`` are selected before the lookup. A model group with no models
-    raises an error rather than giving missing expected counts.
+    raises an error rather than giving missing expected counts. A missing model group
+    gives missing models, so its row gets missing expected counts, as the note in
+    ``apply_models`` says.
 
     :param plateau_models_expr: Plateau models as ``build_models`` returns them: a
         DictExpression by model group, or a struct of them by form name.
@@ -1001,10 +1003,13 @@ def get_plateau_models_for_group(
             f" {missing_fields}."
         )
     key = model_group_expr.select(*key_fields)
-    return (
+    # Hail's contains is False for a missing key, so without the check a row with no
+    # model group would raise rather than get missing models.
+    return hl.or_missing(
+        hl.is_defined(key),
         hl.case()
         .when(plateau_models_expr.contains(key), plateau_models_expr[key])
-        .or_error(hl.format("No plateau model for model group %s", key))
+        .or_error(hl.format("No plateau model for model group %s", key)),
     )
 
 

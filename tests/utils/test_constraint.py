@@ -1,12 +1,19 @@
 """Tests for the constraint utility module."""
 
+import logging
 import math
-from typing import List, Optional
+import warnings
+from typing import Any, Dict, List, Optional, Tuple
 
 import hail as hl
+import numpy as np
 import pytest
+import scipy.optimize
 
+import gnomad.utils.constraint.models as constraint_models
 from gnomad.utils.constraint import (
+    PLATEAU_MODEL_FORMS,
+    PlateauModelForm,
     _resolve_row_annotation_expr,
     aggregate_constraint_metrics_expr,
     annotate_bins_by_threshold,
@@ -25,12 +32,18 @@ from gnomad.utils.constraint import (
     coverage_correction_expr,
     get_all_gen_anc_lengths,
     get_constraint_grouping_expr,
+    get_plateau_model_form,
+    get_plateau_models_for_group,
     oe_confidence_interval,
     rank_and_assign_bins,
     rank_array_element_metrics,
     variant_observed_and_possible_expr,
     variant_observed_expr,
     weighted_sum_agg_expr,
+)
+from gnomad.utils.constraint.models import (
+    _EXPONENTIAL_PLATEAU_STARTING_POINTS,
+    _fit_exponential_plateau_model,
 )
 
 requires_qgamma = pytest.mark.skipif(
@@ -1542,6 +1555,64 @@ class TestGetConstraintGroupingExpr:
         assert result.modifier == "None"
 
 
+EXPONENTIAL_MODELS = {
+    "autosome_or_par": [(0.0332, 0.9632, 0.346e8), (0.08, 0.9, 0.2e8)],
+    "chrx_nonpar": [(0.0767, 0.9233, 0.211e8), (0.1, 0.85, 0.1e8)],
+}
+"""Exponential plateau model ``(c, c0, k)`` of each region and frequency entry."""
+
+WEIGHTED_LINEAR = get_plateau_model_form("linear", weighted=True)
+"""Linear plateau model form weighted by possible variants."""
+
+
+def _exponential_ht() -> hl.Table:
+    """
+    Build a build_models input Table whose counts follow ``EXPONENTIAL_MODELS``.
+
+    Each region has 20 high coverage points, the methylation levels of one
+    substitution, each with its own mutation rate, and a low coverage point with
+    nothing observed, which the plateau models must leave out.
+    """
+    rows = []
+    for region, models in EXPONENTIAL_MODELS.items():
+        for level, mu in enumerate(np.geomspace(0.1e-8, 14e-8, 20)):
+            observed = [
+                round(1e6 * (1 - c - c0 * math.exp(-k * mu))) for c, c0, k in models
+            ]
+            rows.append((level, float(mu), region, 40, observed))
+        rows.append((0, 0.1e-8, region, 10, [0, 0]))
+
+    return hl.Table.parallelize(
+        [
+            {
+                "context": "ACA",
+                "ref": "C",
+                "alt": "T",
+                "methylation_level": level,
+                "mu_snp": mu,
+                "cpg": False,
+                "genomic_region": region,
+                "cov": cov,
+                "observed_variants": observed,
+                "possible_variants": 1_000_000,
+            }
+            for level, mu, region, cov, observed in rows
+        ],
+        hl.tstruct(
+            context=hl.tstr,
+            ref=hl.tstr,
+            alt=hl.tstr,
+            methylation_level=hl.tint32,
+            mu_snp=hl.tfloat64,
+            cpg=hl.tbool,
+            genomic_region=hl.tstr,
+            cov=hl.tint32,
+            observed_variants=hl.tarray(hl.tint64),
+            possible_variants=hl.tint64,
+        ),
+    )
+
+
 class TestBuildModels:
     """Test the build_models function."""
 
@@ -1616,6 +1687,1114 @@ class TestBuildModels:
             _coverage_model(self.AUTOSOME_ROWS + chrx_rows)
         )
 
+    def test_exponential_plateau_models(self) -> None:
+        """
+        Test the exponential plateau model of each model group and frequency entry.
+
+        The model groups are the regions without ``cpg``, so CpG and non-CpG sites
+        share a model, as in gnomad-constraint, and each region and entry has its own
+        parameters, so a model fit to the wrong points fails.
+        """
+        ht = _exponential_ht()
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        assert plateau_models.dtype == hl.tdict(
+            hl.tstruct(genomic_region=hl.tstr),
+            hl.tarray(hl.tstruct(c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64)),
+        )
+        models = hl.eval(plateau_models)
+        assert {group.genomic_region for group in models} == set(EXPONENTIAL_MODELS)
+        for group, group_models in models.items():
+            expected = EXPONENTIAL_MODELS[group.genomic_region]
+            assert len(group_models) == len(expected)
+            for model, (c, c0, k) in zip(group_models, expected):
+                assert [model.c, model.c0, model.k] == pytest.approx(
+                    [c, c0, k], rel=1e-3
+                )
+
+    def test_exponential_plateau_models_with_array_possible(self) -> None:
+        """
+        Test exponential models when the possible counts are arrays too.
+
+        Each frequency entry has its own possible counts, unequal across points (rising
+        for one entry and falling for the other), so a fit given another entry's
+        possible counts fails.
+        """
+        mu = np.geomspace(0.1e-8, 14e-8, 20)
+        possible = [
+            np.arange(1, 21, dtype=np.int64) * 20_000,
+            np.arange(20, 0, -1, dtype=np.int64) * 3_000,
+        ]
+        rows = []
+        expected = {}
+        for region, models in EXPONENTIAL_MODELS.items():
+            observed = [
+                np.round(entry_possible * (1 - c - c0 * np.exp(-k * mu))).astype(
+                    np.int64
+                )
+                for entry_possible, (c, c0, k) in zip(possible, models)
+            ]
+            expected[region] = [
+                _fit_exponential_plateau_model(
+                    mu, entry_possible, entry_observed, weighted=True
+                )
+                for entry_possible, entry_observed in zip(possible, observed)
+            ]
+            rows.extend(
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": level,
+                    "mu_snp": float(mu[level]),
+                    "cpg": False,
+                    "genomic_region": region,
+                    "cov": 40,
+                    "observed_variants": [int(entry[level]) for entry in observed],
+                    "possible_variants": [int(entry[level]) for entry in possible],
+                }
+                for level in range(len(mu))
+            )
+        ht = hl.Table.parallelize(
+            rows,
+            hl.tstruct(
+                context=hl.tstr,
+                ref=hl.tstr,
+                alt=hl.tstr,
+                methylation_level=hl.tint32,
+                mu_snp=hl.tfloat64,
+                cpg=hl.tbool,
+                genomic_region=hl.tstr,
+                cov=hl.tint32,
+                observed_variants=hl.tarray(hl.tint64),
+                possible_variants=hl.tarray(hl.tint64),
+            ),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=True,
+            model_group_expr=hl.struct(
+                high_or_low_coverage="high",
+                model_group=hl.struct(genomic_region=ht.genomic_region),
+            ),
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        for group, group_models in hl.eval(plateau_models).items():
+            for model, fit in zip(group_models, expected[group.genomic_region]):
+                assert [model.c, model.c0, model.k] == pytest.approx(
+                    [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+                )
+
+    def test_exponential_skips_missing_points(self) -> None:
+        """
+        Test that a point with a missing mutation rate is left out of the exponential fit.
+
+        ``hl.agg.linreg`` skips such a point for the lines; the exponential fit would
+        otherwise raise on it.
+        """
+        ht = _exponential_ht()
+        missing_ht = hl.Table.parallelize(
+            [
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": 99,
+                    "mu_snp": None,
+                    "cpg": False,
+                    "genomic_region": "autosome_or_par",
+                    "cov": 40,
+                    "observed_variants": [5, 5],
+                    "possible_variants": 1_000_000,
+                }
+            ],
+            ht.row.dtype,
+        )
+
+        def _models(ht: hl.Table) -> Dict[hl.Struct, Any]:
+            """Return the exponential plateau models of each region of ``ht``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            return hl.eval(plateau_models)
+
+        assert _models(ht.union(missing_ht)) == _models(ht)
+
+    def test_exponential_with_no_points(self, caplog: pytest.LogCaptureFixture) -> None:
+        """
+        Test that a group with no points to fit gets a missing model, as the lines do.
+
+        Every chrX point has a missing mutation rate, so its models were the model of
+        nothing observed (``c = 1``), which gave expected counts of 0. The other
+        region's models are still fit.
+        """
+        ht = _exponential_ht()
+        ht = ht.annotate(
+            mu_snp=hl.or_missing(ht.genomic_region != "chrx_nonpar", ht.mu_snp)
+        )
+
+        def _models(form: str) -> Dict[hl.Struct, Any]:
+            """Return the plateau models of ``form`` of each region of ``ht``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form=form,
+            )
+            return hl.eval(plateau_models)
+
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            models = _models("exponential")
+
+        chrx = hl.Struct(genomic_region="chrx_nonpar")
+        assert models[chrx] == [None, None]
+        assert _models("linear")[chrx] == [None, None]
+        for model, (c, c0, k) in zip(
+            models[hl.Struct(genomic_region="autosome_or_par")],
+            EXPONENTIAL_MODELS["autosome_or_par"],
+        ):
+            assert [model.c, model.c0, model.k] == pytest.approx([c, c0, k], rel=1e-3)
+        messages = [m for m in caplog.messages if "no points to fit" in m]
+        assert len(messages) == 2
+        assert all("chrx_nonpar" in m for m in messages)
+
+        # Applied, the missing models give chrX missing expected variants.
+        model_type = hl.tarray(PLATEAU_MODEL_FORMS["exponential"].model_type)
+        expected = {
+            region: hl.eval(
+                apply_models(
+                    hl.float64(1e-8),
+                    hl.literal(models[hl.Struct(genomic_region=region)], model_type),
+                    hl.int64(1000),
+                    coverage_expr=hl.int32(40),
+                    cpg_expr=hl.bool(False),
+                ).expected_variants
+            )
+            for region in EXPONENTIAL_MODELS
+        }
+        assert expected["chrx_nonpar"] == [None, None]
+        assert None not in expected["autosome_or_par"]
+
+    def test_exponential_with_no_points_and_scalar_counts(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test a group with no points when the counts are scalars, one model per group.
+
+        chrX gets a single missing model, and its warning names the group alone, with
+        no frequency entry.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS + [("chrx_nonpar", 40, 7)])
+        ht = ht.annotate(
+            mu_snp=hl.or_missing(ht.genomic_region != "chrx_nonpar", ht.mu_snp)
+        )
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            models = hl.eval(plateau_models)
+
+        assert models[hl.Struct(genomic_region="chrx_nonpar")] is None
+        assert models[hl.Struct(genomic_region="autosome_or_par")] is not None
+        messages = [m for m in caplog.messages if "no points to fit" in m]
+        assert len(messages) == 1
+        assert "chrx_nonpar" in messages[0]
+        assert "frequency entry" not in messages[0]
+
+    def test_exponential_not_converged_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that a fit that didn't converge is logged with its group and entry.
+
+        Every fit is made to report that it didn't converge, so each region and
+        frequency entry gets one warning that names it, and its model is still kept.
+        """
+        monkeypatch.setattr(
+            constraint_models,
+            "_fit_exponential_plateau_model",
+            lambda *args, **kwargs: {"c": 0.1, "c0": 0.5, "k": 1.0, "converged": False},
+        )
+        ht = _exponential_ht()
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form="exponential",
+            )
+            models = hl.eval(plateau_models)
+
+        messages = [m for m in caplog.messages if "didn't converge" in m]
+        assert len(messages) == 4
+        for region in EXPONENTIAL_MODELS:
+            for entry in range(2):
+                assert any(
+                    region in m and f"frequency entry {entry}" in m for m in messages
+                )
+        assert models[hl.Struct(genomic_region="chrx_nonpar")][1] == hl.Struct(
+            c=0.1, c0=0.5, k=1.0
+        )
+
+    def test_not_converged_warning_names_the_form(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        Test that with several forms, each fit's warning names its form.
+
+        A weighted and an unweighted exponential form are fit in one pass, so the
+        model group and frequency entry alone wouldn't say which fit it was.
+        """
+        monkeypatch.setattr(
+            constraint_models,
+            "_fit_exponential_plateau_model",
+            lambda *args, **kwargs: {"c": 0.1, "c0": 0.5, "k": 1.0, "converged": False},
+        )
+        ht = _exponential_ht()
+        with caplog.at_level(logging.WARNING, logger="constraint_utils"):
+            build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=hl.struct(genomic_region=ht.genomic_region),
+                ),
+                skip_coverage_model=True,
+                plateau_model_form={
+                    "weighted": "exponential",
+                    "unweighted": get_plateau_model_form("exponential", weighted=False),
+                },
+            )
+
+        messages = [m for m in caplog.messages if "didn't converge" in m]
+        assert len(messages) == 8
+        for name in ("weighted", "unweighted"):
+            prefix = f"The exponential plateau model of form {name!r}, "
+            assert sum(m.startswith(prefix) for m in messages) == 4
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_linear_plateau_models(self, weighted: bool) -> None:
+        """
+        Test the linear plateau model of each model group and frequency entry.
+
+        Each is the least squares line of the proportion observed on the mutation rate
+        through the high coverage points, so a model fit to the low coverage point or
+        to the wrong entry fails. The points have unequal possible counts, so the
+        default unweighted line and the line weighted by possible counts differ.
+        """
+        ht = _exponential_ht()
+        # Scale each point's counts by its methylation level + 1, keeping its
+        # proportion observed.
+        scale = ht.methylation_level + 1
+        ht = ht.annotate(
+            observed_variants=ht.observed_variants.map(lambda o: o * scale),
+            possible_variants=ht.possible_variants * scale,
+        )
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=weighted,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
+        )
+
+        mu = np.geomspace(0.1e-8, 14e-8, 20)
+        possible = 1e6 * np.arange(1, 21)
+        for group, group_models in hl.eval(plateau_models).items():
+            expected = EXPONENTIAL_MODELS[group.genomic_region]
+            assert len(group_models) == len(expected)
+            for model, (c, c0, k) in zip(group_models, expected):
+                proportion = np.round(1e6 * (1 - c - c0 * np.exp(-k * mu))) / 1e6
+                slope, intercept = np.polyfit(
+                    mu, proportion, 1, w=np.sqrt(possible) if weighted else None
+                )
+                assert model == pytest.approx([intercept, slope], rel=1e-6)
+
+    def test_exponential_coverage_model_matches_linear(self) -> None:
+        """
+        Test that the coverage model doesn't depend on the plateau model form.
+
+        With single counts, each exponential plateau model is a struct, not an array.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        coverage_model, _ = build_models(ht, ht.cov)
+        exponential_coverage_model, plateau_models = build_models(
+            ht, ht.cov, plateau_model_form="exponential"
+        )
+
+        assert hl.eval(exponential_coverage_model) == pytest.approx(
+            hl.eval(coverage_model)
+        )
+        assert plateau_models.dtype.value_type == hl.tstruct(
+            c=hl.tfloat64, c0=hl.tfloat64, k=hl.tfloat64
+        )
+        # Both high coverage points have 5 of 10 possible variants observed, so the
+        # fit is flat at 0.5 (its parameters aren't identifiable, but its value is).
+        (model,) = hl.eval(plateau_models).values()
+        for mu in (1e-8, 2e-8):
+            assert 1 - model.c - model.c0 * math.exp(-model.k * mu) == pytest.approx(
+                0.5, abs=1e-6
+            )
+
+    def test_unknown_plateau_model_form(self) -> None:
+        """Test that an unknown form raises."""
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError, match="Unknown plateau model form"):
+            build_models(ht, ht.cov, plateau_model_form="quadratic")
+
+    @pytest.mark.parametrize("plateau_model_form", [[], {}])
+    def test_no_plateau_model_forms(self, plateau_model_form: Any) -> None:
+        """Test that an empty list or dict of forms raises a clear error, not Hail's."""
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError, match="at least one form"):
+            build_models(ht, ht.cov, plateau_model_form=plateau_model_form)
+
+    def test_plateau_model_form_of_none(self) -> None:
+        """
+        Test that a form of None raises a clear error.
+
+        It would otherwise go on to the lookup by model type and say it can't tell the
+        form of models of type None.
+        """
+        ht = self._models_ht(self.AUTOSOME_ROWS)
+        with pytest.raises(ValueError, match="plateau_model_form is required"):
+            build_models(ht, ht.cov, plateau_model_form=None)
+        with pytest.raises(ValueError, match="plateau_model_form is required"):
+            get_plateau_model_form(None)
+
+    @staticmethod
+    def _noisy_ht() -> Tuple[hl.Table, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Build a build_models input Table of noisy counts with unequal possible counts.
+
+        The weighted and unweighted models of these points differ, for both forms.
+
+        :return: The Table, and the mutation rates, possible counts, and observed
+            counts of its points.
+        """
+        rng = np.random.default_rng(0)
+        mu = np.geomspace(0.1e-8, 14e-8, 15)
+        possible = rng.integers(200, 200_000, len(mu))
+        observed = rng.binomial(possible, 1 - 0.03 - 0.95 * np.exp(-0.4e8 * mu))
+        ht = hl.Table.parallelize(
+            [
+                {
+                    "context": "ACA",
+                    "ref": "C",
+                    "alt": "T",
+                    "methylation_level": level,
+                    "mu_snp": float(m),
+                    "cpg": False,
+                    "cov": 40,
+                    "observed_variants": int(o),
+                    "possible_variants": int(p),
+                }
+                for level, (m, p, o) in enumerate(zip(mu, possible, observed))
+            ],
+            hl.tstruct(
+                context=hl.tstr,
+                ref=hl.tstr,
+                alt=hl.tstr,
+                methylation_level=hl.tint32,
+                mu_snp=hl.tfloat64,
+                cpg=hl.tbool,
+                cov=hl.tint32,
+                observed_variants=hl.tint64,
+                possible_variants=hl.tint64,
+            ),
+        )
+        return ht, mu, possible, observed
+
+    @pytest.mark.parametrize("weighted", [None, False, True])
+    def test_weighted_exponential_plateau_models(
+        self, weighted: Optional[bool]
+    ) -> None:
+        """
+        Test that ``weighted`` reaches the exponential fit, which is weighted by default.
+
+        The points have unequal possible counts and noisy observed counts, so the
+        weighted and unweighted fits differ, and each must match the fit of the same
+        points with the same weighting. None keeps the exponential form's weighting.
+        """
+        ht, mu, possible, observed = self._noisy_ht()
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=weighted,
+            skip_coverage_model=True,
+            plateau_model_form="exponential",
+        )
+
+        (model,) = hl.eval(plateau_models).values()
+        is_weighted = True if weighted is None else weighted
+        fit = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=is_weighted
+        )
+        other = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=not is_weighted
+        )
+        assert [model.c, model.c0, model.k] == pytest.approx(
+            [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+        )
+        assert model.k != pytest.approx(other["k"], rel=1e-3)
+
+    @pytest.mark.parametrize(
+        "weighted, plateau_model_form, linear_weighted, exponential_weighted",
+        [
+            (None, ["linear", "exponential"], False, True),
+            (True, ["linear", "exponential"], True, True),
+            (False, ["linear", "exponential"], False, False),
+            (
+                None,
+                {"linear": WEIGHTED_LINEAR, "exponential": "exponential"},
+                True,
+                True,
+            ),
+            (
+                False,
+                {"linear": WEIGHTED_LINEAR, "exponential": "exponential"},
+                False,
+                False,
+            ),
+        ],
+    )
+    def test_weighting_of_several_forms(
+        self,
+        weighted: Optional[bool],
+        plateau_model_form: Any,
+        linear_weighted: bool,
+        exponential_weighted: bool,
+    ) -> None:
+        """
+        Test the weighting of each form when several are built in one pass.
+
+        ``weighted=None`` keeps each form's own weighting: the lines unweighted, the
+        exponential weighted, or a form's weighting changed by
+        ``get_plateau_model_form``. True or False applies to every form.
+        """
+        ht, mu, possible, observed = self._noisy_ht()
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            weighted=weighted,
+            skip_coverage_model=True,
+            plateau_model_form=plateau_model_form,
+        )
+        models = hl.eval(plateau_models)
+
+        (line,) = models["linear"].values()
+        slope, intercept = np.polyfit(
+            mu,
+            observed / possible,
+            1,
+            w=np.sqrt(possible) if linear_weighted else None,
+        )
+        assert line == pytest.approx([intercept, slope], rel=1e-6)
+        (exponential,) = models["exponential"].values()
+        fit = _fit_exponential_plateau_model(
+            mu, possible, observed, weighted=exponential_weighted
+        )
+        assert [exponential.c, exponential.c0, exponential.k] == pytest.approx(
+            [fit["c"], fit["c0"], fit["k"]], rel=1e-6
+        )
+
+
+class TestFitExponentialPlateauModel:
+    """Test the _fit_exponential_plateau_model function."""
+
+    # 92 points at the mutation rates of most contexts and 12 at those of methylated
+    # CpG transitions, which have fewer possible variants.
+    MU = np.concatenate(
+        [np.geomspace(0.09e-8, 2e-8, 92), np.linspace(2.5e-8, 14e-8, 12)]
+    )
+    POSSIBLE = np.concatenate([np.full(92, 200_000.0), np.full(12, 30_000.0)])
+
+    AUTOSOME_MODEL = (0.0332, 0.9632, 0.346e8)
+    """An autosome-like model ``(c, c0, k)``, with ``k`` per unit mu."""
+
+    SPARSE = (
+        np.array([1.5e-9, 2.3e-9, 7.3e-9, 1.14e-8, 1.34e-8, 2.64e-8, 3.82e-8, 8.34e-8]),
+        np.array([1251, 117, 229, 14389, 1114, 78844, 4248, 30198], dtype=np.float64),
+        np.array([137, 31, 132, 8625, 814, 78443, 3832, 21932], dtype=np.float64),
+    )
+    """Sparse counts ``(mu, possible, observed)`` on which some starts stop early."""
+
+    @classmethod
+    def _observed(cls, c: float, c0: float, k: float) -> np.ndarray:
+        """Return the observed counts the model gives, rounded to integers."""
+        return np.round(cls.POSSIBLE * (1 - c - c0 * np.exp(-k * cls.MU)))
+
+    @staticmethod
+    def _log_likelihood(
+        fit: Dict[str, Any],
+        mu: np.ndarray,
+        possible: np.ndarray,
+        observed: np.ndarray,
+    ) -> float:
+        """Return the binomial log-likelihood of a fit, without its constant term."""
+        p = 1 - fit["c"] - fit["c0"] * np.exp(-fit["k"] * mu)
+        return float(
+            np.sum(observed * np.log(p) + (possible - observed) * np.log1p(-p))
+        )
+
+    def test_several_starting_points(self) -> None:
+        """
+        Test that the best of the starting points is kept on sparse counts.
+
+        On these counts, the first starting point alone stops at a flat model (``c0``
+        near 0) about 4,600 log-likelihood units worse, and still reports convergence,
+        so a fit that kept the first start, or any single one, fails.
+        """
+        fit = _fit_exponential_plateau_model(*self.SPARSE)
+        first_start = _fit_exponential_plateau_model(
+            *self.SPARSE, starting_points=(_EXPONENTIAL_PLATEAU_STARTING_POINTS[0],)
+        )
+
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            [0.0891, 0.9109, 1.672e8], rel=1e-3
+        )
+        assert first_start["converged"] and first_start["c0"] < 1e-6
+        assert self._log_likelihood(fit, *self.SPARSE) > (
+            self._log_likelihood(first_start, *self.SPARSE) + 1000
+        )
+
+    def test_noisy_counts(self) -> None:
+        """
+        Test the fit on noisy counts with unequal possible variants.
+
+        It matches a constrained fit of the same likelihood in ``c``, ``c0``, and
+        ``k`` directly (SLSQP), and its likelihood is at least as high.
+        """
+        rng = np.random.default_rng(3)
+        c, c0, k = self.AUTOSOME_MODEL
+        possible = rng.integers(500, 300_000, len(self.MU)).astype(np.float64)
+        observed = rng.binomial(
+            possible.astype(np.int64), 1 - c - c0 * np.exp(-k * self.MU)
+        ).astype(np.float64)
+        fit = _fit_exponential_plateau_model(self.MU, possible, observed)
+
+        mean_mu = np.average(self.MU, weights=possible)
+
+        def _neg_log_likelihood(params: np.ndarray) -> float:
+            """Return the negative log-likelihood per possible variant of c, c0, k."""
+            params_fit = {"c": params[0], "c0": params[1], "k": params[2] / mean_mu}
+            return (
+                -self._log_likelihood(params_fit, self.MU, possible, observed)
+                / possible.sum()
+            )
+
+        other = scipy.optimize.minimize(
+            _neg_log_likelihood,
+            [0.05, 0.9, 0.3],
+            method="SLSQP",
+            bounds=[(1e-9, 1), (0, 1), (1e-6, 100)],
+            constraints=[{"type": "ineq", "fun": lambda params: 1 - sum(params[:2])}],
+            options={"ftol": 1e-15, "maxiter": 1000},
+        )
+
+        assert other.success
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            [other.x[0], other.x[1], other.x[2] / mean_mu], rel=1e-4
+        )
+        assert self._log_likelihood(fit, self.MU, possible, observed) >= (
+            -other.fun * possible.sum() - 1e-6
+        )
+
+    @pytest.mark.parametrize(
+        "c, c0, k",
+        # The second has a probability of 0.07 at a mu of 0.
+        [AUTOSOME_MODEL, (0.03, 0.9, 0.5e8)],
+    )
+    def test_recovers_parameters(self, c: float, c0: float, k: float) -> None:
+        """Test that the fit recovers the parameters that gave the counts."""
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, self._observed(c, c0, k)
+        )
+
+        assert fit["converged"]
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx([c, c0, k], rel=1e-3)
+
+    def test_reaches_c0_bound(self) -> None:
+        """
+        Test that the fit reaches ``c0 = 1 - c``, a probability of 0 at a mu of 0.
+
+        The counts come from a model on the bound, which a fit of
+        ``c0 = (1 - c) * expit(t)`` could only approach.
+        """
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, self._observed(0.0767, 0.9233, 0.211e8)
+        )
+
+        assert fit["c"] + fit["c0"] == pytest.approx(1.0, abs=1e-6)
+        assert fit["k"] == pytest.approx(0.211e8, rel=1e-3)
+
+    @pytest.mark.parametrize("start", [(0.9, 0.1, 100.0), (0.5, 0.5, 0.001)])
+    def test_far_starting_point(self, start: Tuple[float, float, float]) -> None:
+        """Test that a starting point far from the fit still reaches it."""
+        observed = self._observed(*self.AUTOSOME_MODEL)
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, observed, starting_points=(start,)
+        )
+        expected = _fit_exponential_plateau_model(self.MU, self.POSSIBLE, observed)
+
+        for param in ["c", "c0", "k"]:
+            assert fit[param] == pytest.approx(expected[param], rel=1e-5)
+
+    def test_units_of_mu(self) -> None:
+        """Test that the fit doesn't depend on the units of mu, and ``k`` is per unit."""
+        observed = self._observed(*self.AUTOSOME_MODEL)
+        fit = _fit_exponential_plateau_model(self.MU, self.POSSIBLE, observed)
+        fit_per_1e8 = _fit_exponential_plateau_model(
+            self.MU * 1e8, self.POSSIBLE, observed
+        )
+
+        assert fit_per_1e8["c"] == pytest.approx(fit["c"], rel=1e-6)
+        assert fit_per_1e8["c0"] == pytest.approx(fit["c0"], rel=1e-6)
+        assert fit_per_1e8["k"] == pytest.approx(fit["k"] * 1e-8, rel=1e-6)
+
+    def test_unweighted(self) -> None:
+        """
+        Test that the unweighted fit counts every point the same.
+
+        It matches the weighted fit of the same proportions observed with equal
+        possible counts, and differs from the weighted fit of the original counts.
+        """
+        rng = np.random.default_rng(0)
+        possible = rng.integers(100, 100_000, len(self.MU)).astype(np.float64)
+        c, c0, k = self.AUTOSOME_MODEL
+        observed = rng.binomial(
+            possible.astype(np.int64), 1 - c - c0 * np.exp(-k * self.MU)
+        ).astype(np.float64)
+
+        unweighted = _fit_exponential_plateau_model(
+            self.MU, possible, observed, weighted=False
+        )
+        equal = _fit_exponential_plateau_model(
+            self.MU, np.full_like(possible, 1000.0), 1000 * observed / possible
+        )
+        weighted = _fit_exponential_plateau_model(self.MU, possible, observed)
+
+        for param in ["c", "c0", "k"]:
+            assert unweighted[param] == pytest.approx(equal[param], rel=1e-6)
+        assert unweighted["k"] != pytest.approx(weighted["k"], rel=1e-3)
+
+    def test_no_observed_variants(self) -> None:
+        """Test that no observed variants give a model of 0 at every mu, as a line does."""
+        fit = _fit_exponential_plateau_model(
+            self.MU, self.POSSIBLE, np.zeros_like(self.MU)
+        )
+
+        assert fit == {"c": 1.0, "c0": 0.0, "k": 0.0, "converged": True}
+
+    @classmethod
+    def _counts_with_mu_of_zero(cls) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(mu, possible, observed)`` of ``AUTOSOME_MODEL`` and a mu of 0."""
+        c, c0, k = cls.AUTOSOME_MODEL
+        return (
+            np.append(cls.MU, 0.0),
+            np.append(cls.POSSIBLE, 200_000.0),
+            np.append(cls._observed(c, c0, k), round(200_000 * (1 - c - c0))),
+        )
+
+    def test_mutation_rate_of_zero(self) -> None:
+        """
+        Test that a point with a mu of 0 is fit, where the model is ``1 - c - c0``.
+
+        A group with nothing observed in the mutation rate calculation gets a mu of 0,
+        as can happen with the mutation rates of a small region.
+        """
+        fit = _fit_exponential_plateau_model(*self._counts_with_mu_of_zero())
+
+        assert fit["converged"]
+        assert [fit["c"], fit["c0"], fit["k"]] == pytest.approx(
+            list(self.AUTOSOME_MODEL), rel=1e-3
+        )
+
+    def test_overflow_gives_no_numpy_warnings(self) -> None:
+        """
+        Test that a fit whose starts push ``k`` past the float range warns nothing.
+
+        Every point is saturated, including the one at a mu of 0, so the default
+        starts push ``k`` until ``k * mu`` overflows and is undefined at the mu of 0.
+        numpy would print hundreds of overflow and invalid-value warnings about them
+        on the driver. The fit still gives a proportion of 1 at every mu.
+        """
+        mu = [0.0, 1e-8, 2e-8]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fit = _fit_exponential_plateau_model(mu, [10, 1000, 1000], [10, 1000, 1000])
+
+        for x in mu:
+            assert 1 - fit["c"] - fit["c0"] * math.exp(-fit["k"] * x) == pytest.approx(
+                1.0, abs=1e-6
+            )
+
+    @pytest.mark.parametrize(
+        "mu, possible, observed",
+        [
+            ([1e-8, 2e-8], [10, 10], [1]),
+            ([1e-8, -2e-8], [10, 10], [1, 1]),
+            ([0.0, 0.0], [10, 10], [1, 1]),
+            ([1e-8, 2e-8], [10, 10], [1, 11]),
+        ],
+    )
+    def test_invalid_input(
+        self, mu: List[float], possible: List[int], observed: List[int]
+    ) -> None:
+        """
+        Test that invalid inputs raise.
+
+        They are mismatched lengths, a negative mu, no positive mu, and more observed
+        than possible.
+        """
+        with pytest.raises(ValueError):
+            _fit_exponential_plateau_model(mu, possible, observed)
+
+
+class TestPlateauModelForms:
+    """Test building and applying plateau model forms through ``PlateauModelForm``."""
+
+    @staticmethod
+    def _build(
+        plateau_model_form: Any,
+    ) -> Tuple[hl.Table, hl.expr.Expression]:
+        """Build the plateau models of each region of ``_exponential_ht``."""
+        ht = _exponential_ht()
+        model_group_expr = hl.struct(
+            high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+            model_group=hl.struct(genomic_region=ht.genomic_region),
+        )
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=model_group_expr,
+            skip_coverage_model=True,
+            plateau_model_form=plateau_model_form,
+        )
+        return ht, plateau_models
+
+    def test_get_plateau_model_form(self) -> None:
+        """
+        Test that ``get_plateau_model_form`` changes only the form it returns.
+
+        The forms in ``PLATEAU_MODEL_FORMS`` keep their weighting: the lines
+        unweighted, and the exponential weighted.
+        """
+        weighted_linear = get_plateau_model_form("linear", weighted=True)
+        unweighted_exponential = get_plateau_model_form(
+            PLATEAU_MODEL_FORMS["exponential"], weighted=False
+        )
+
+        assert weighted_linear == PLATEAU_MODEL_FORMS["linear"]._replace(weighted=True)
+        assert unweighted_exponential == PLATEAU_MODEL_FORMS["exponential"]._replace(
+            weighted=False
+        )
+        assert not PLATEAU_MODEL_FORMS["linear"].weighted
+        assert PLATEAU_MODEL_FORMS["exponential"].weighted
+        assert (
+            get_plateau_model_form("exponential") == PLATEAU_MODEL_FORMS["exponential"]
+        )
+        assert get_plateau_model_form(weighted_linear) == weighted_linear
+
+        by_region = get_plateau_model_form(
+            "exponential", model_group_fields=["genomic_region"]
+        )
+        assert by_region.model_group_fields == ("genomic_region",)
+        assert get_plateau_model_form(
+            "exponential", model_group_fields="genomic_region"
+        ).model_group_fields == ("genomic_region",)
+        assert get_plateau_model_form(by_region, weighted=False) == by_region._replace(
+            weighted=False
+        )
+        assert PLATEAU_MODEL_FORMS["exponential"].model_group_fields is None
+
+    def test_forms_at_different_groupings(self) -> None:
+        """
+        Test that forms fit at different groupings are built in one pass.
+
+        The lines are fit per CpG status and region, weighted, and the exponential
+        models per region, unweighted, and each form's models match building that
+        form alone with its own grouping and weighting. The points have unequal
+        possible counts and perturbed proportions, so each form's weighted and
+        unweighted models differ.
+        """
+        ht = _exponential_ht()
+        scale = ht.methylation_level + 1
+        noise = 1 + 0.02 * (ht.methylation_level % 3 - 1)
+        ht = ht.annotate(
+            cpg=ht.methylation_level >= 10,
+            possible_variants=ht.possible_variants * scale,
+            observed_variants=ht.observed_variants.map(
+                lambda o: hl.int64(hl.floor(o * scale * noise))
+            ),
+        )
+        by_cpg_and_region = hl.struct(cpg=ht.cpg, genomic_region=ht.genomic_region)
+        by_region = hl.struct(genomic_region=ht.genomic_region)
+        weighted_lines = get_plateau_model_form("linear", weighted=True)
+        unweighted_exponential = get_plateau_model_form("exponential", weighted=False)
+
+        def _build(model_group_expr: hl.expr.StructExpression, form: Any) -> Any:
+            """Return the plateau models of ``form`` built per ``model_group_expr``."""
+            _, plateau_models = build_models(
+                ht,
+                ht.cov,
+                model_group_expr=hl.struct(
+                    high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                    model_group=model_group_expr,
+                ),
+                skip_coverage_model=True,
+                plateau_model_form=form,
+            )
+            return hl.eval(plateau_models)
+
+        models = _build(
+            by_cpg_and_region,
+            {
+                "linear": weighted_lines,
+                "exponential": get_plateau_model_form(
+                    unweighted_exponential, model_group_fields=("genomic_region",)
+                ),
+            },
+        )
+
+        assert len(models["linear"]) == 4
+        assert models["linear"] == _build(by_cpg_and_region, weighted_lines)
+        assert set(models["exponential"]) == {
+            hl.Struct(genomic_region=region) for region in EXPONENTIAL_MODELS
+        }
+        assert models["exponential"] == _build(by_region, unweighted_exponential)
+
+        # The other weighting gives other models, so a form that lost its weighting
+        # in the pass would fail above.
+        group = hl.Struct(cpg=True, genomic_region="autosome_or_par")
+        unweighted_line = _build(by_cpg_and_region, "linear")[group][0]
+        assert models["linear"][group][0][1] != pytest.approx(
+            unweighted_line[1], rel=1e-3
+        )
+        region = hl.Struct(genomic_region="autosome_or_par")
+        weighted_exponential = _build(by_region, "exponential")[region][0]
+        assert models["exponential"][region][0].k != pytest.approx(
+            weighted_exponential.k, rel=1e-3
+        )
+
+    def test_get_plateau_models_for_group(self) -> None:
+        """
+        Test looking up and applying one site's models of forms at different groupings.
+
+        The lines are keyed by CpG status and region and the exponential models by
+        region, so the lookup selects each form's own fields from the full model
+        group. A missing model group gets missing models and expected variants, as
+        ``apply_models``' note says. A group with no model, or a model group without
+        one of the key fields, raises.
+        """
+        ht = _exponential_ht()
+        ht = ht.annotate(cpg=ht.methylation_level >= 10)
+        _, plateau_models = build_models(
+            ht,
+            ht.cov,
+            model_group_expr=hl.struct(
+                high_or_low_coverage=hl.if_else(ht.cov >= 30, "high", "low"),
+                model_group=hl.struct(cpg=ht.cpg, genomic_region=ht.genomic_region),
+            ),
+            skip_coverage_model=True,
+            plateau_model_form={
+                "linear": "linear",
+                "exponential": get_plateau_model_form(
+                    "exponential", model_group_fields=("genomic_region",)
+                ),
+            },
+        )
+        models = hl.eval(plateau_models)
+        group = hl.Struct(cpg=True, genomic_region="chrx_nonpar")
+        site_models_expr = get_plateau_models_for_group(
+            plateau_models, hl.literal(group)
+        )
+
+        site_models = hl.eval(site_models_expr)
+        assert site_models.linear == models["linear"][group]
+        assert (
+            site_models.exponential == models["exponential"][
+                hl.Struct(genomic_region="chrx_nonpar")
+            ]
+        )
+        applied = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                site_models_expr,
+                hl.int64(1000),
+                coverage_expr=hl.int32(40),
+                cpg_expr=hl.bool(True),
+            )
+        )
+        for entry, (exponential, (intercept, slope)) in enumerate(
+            zip(site_models.exponential, site_models.linear)
+        ):
+            ppo = 1 - exponential.c - exponential.c0 * math.exp(-exponential.k * 1e-8)
+            assert applied.expected_variants.exponential[entry] == pytest.approx(
+                1000 * ppo
+            )
+            assert applied.expected_variants.linear[entry] == pytest.approx(
+                1000 * (intercept + slope * 1e-8)
+            )
+
+        no_group_models_expr = get_plateau_models_for_group(
+            plateau_models,
+            hl.missing(hl.tstruct(cpg=hl.tbool, genomic_region=hl.tstr)),
+        )
+        assert hl.eval(no_group_models_expr) == hl.Struct(linear=None, exponential=None)
+        no_group_expected = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                no_group_models_expr,
+                hl.int64(1000),
+                coverage_expr=hl.int32(40),
+                cpg_expr=hl.bool(True),
+            ).expected_variants
+        )
+        assert no_group_expected == hl.Struct(linear=None, exponential=None)
+
+        absent = hl.Struct(cpg=True, genomic_region="chry_nonpar")
+        with pytest.raises(Exception, match="No plateau model for model group"):
+            hl.eval(get_plateau_models_for_group(plateau_models, hl.literal(absent)))
+        with pytest.raises(ValueError, match="cpg"):
+            get_plateau_models_for_group(
+                plateau_models, hl.literal(hl.Struct(genomic_region="chrx_nonpar"))
+            )
+
+    def test_model_types_differ(self) -> None:
+        """
+        Test that no two forms in PLATEAU_MODEL_FORMS share a model type.
+
+        Models applied without their form, such as saved models, are matched to a
+        form by their type, so a shared type would make applying them raise.
+        """
+        model_types = [
+            str(model_type)
+            for form in PLATEAU_MODEL_FORMS.values()
+            for model_type in (form.model_type, hl.tarray(form.model_type))
+        ]
+
+        assert len(set(model_types)) == len(model_types)
+
+    def test_custom_form(self) -> None:
+        """
+        Test that a form not in PLATEAU_MODEL_FORMS can be built and applied.
+
+        The form is a proportion observed of ``c * mu``, with ``c`` the observed
+        variants per unit of mutation rate. Applying its models needs the form, since
+        their type doesn't name it.
+        """
+        proportional = PlateauModelForm(
+            model_type=hl.tstruct(rate=hl.tfloat64),
+            agg=lambda mu, observed, possible, weighted: hl.struct(
+                rate=hl.agg.sum(observed) / hl.agg.sum(possible * mu)
+            ),
+            apply=lambda model, mu: model.rate * mu,
+        )
+        ht, plateau_models = self._build(proportional)
+        models = hl.eval(plateau_models)
+
+        high = ht.filter(ht.cov >= 30).collect()
+        for region in EXPONENTIAL_MODELS:
+            points = [row for row in high if row.genomic_region == region]
+            for entry, model in enumerate(models[hl.Struct(genomic_region=region)]):
+                rate = sum(row.observed_variants[entry] for row in points) / sum(
+                    row.possible_variants * row.mu_snp for row in points
+                )
+                assert model.rate == pytest.approx(rate)
+
+        model = plateau_models[hl.Struct(genomic_region="autosome_or_par")]
+        applied = apply_plateau_models(hl.float64(1e-8), model, proportional)
+        assert hl.eval(applied) == pytest.approx(
+            [m.rate * 1e-8 for m in hl.eval(model)]
+        )
+        with pytest.raises(ValueError, match="plateau_model_form"):
+            apply_plateau_models(hl.float64(1e-8), model)
+
+    def test_several_forms(self) -> None:
+        """
+        Test that several forms are built in one pass and applied side by side.
+
+        Each form's models match building that form alone, and ``apply_models`` gives
+        each form's predicted proportion observed and expected variants by name, with
+        the coverage correction of a low coverage site applied to each form's
+        expected variants.
+        """
+        forms = ["linear", "exponential"]
+        _, plateau_models = self._build(forms)
+        models = hl.eval(plateau_models)
+        for form in forms:
+            _, alone = self._build(form)
+            assert models[form] == hl.eval(alone)
+
+        group = hl.Struct(genomic_region="autosome_or_par")
+        applied = hl.eval(
+            apply_models(
+                hl.float64(1e-8),
+                hl.struct(**{form: plateau_models[form][group] for form in models}),
+                hl.int64(1000),
+                coverage_model=(0.5, 0.01),
+                coverage_expr=hl.int32(10),
+                cpg_expr=hl.bool(False),
+                log10_coverage=False,
+            )
+        )
+
+        # Coverage 10 is low coverage, where the coverage model gives 0.5 + 0.01 * 10.
+        assert applied.coverage_correction == pytest.approx(0.6)
+        exponential_ppo = [
+            1 - model.c - model.c0 * math.exp(-model.k * 1e-8)
+            for model in models["exponential"][group]
+        ]
+        linear_ppo = [
+            intercept + slope * 1e-8 for intercept, slope in models["linear"][group]
+        ]
+        for form, ppo in [("exponential", exponential_ppo), ("linear", linear_ppo)]:
+            assert applied.predicted_proportion_observed[form] == pytest.approx(ppo)
+            assert applied.expected_variants[form] == pytest.approx(
+                [1000 * 0.6 * p for p in ppo]
+            )
+        assert set(models) == set(forms)
+
 
 class TestCalibrationModelGroupExpr:
     """Test the calibration_model_group_expr function."""
@@ -1687,6 +2866,104 @@ class TestApplyPlateauModels:
         )
 
         assert result == pytest.approx([1.1, 0.5])
+
+    @pytest.mark.parametrize("element_type", [hl.tint32, hl.tint64, hl.tfloat32])
+    def test_lines_of_other_numeric_types(self, element_type: hl.HailType) -> None:
+        """
+        Test that lines of integers or float32 are applied as lines.
+
+        They were applied before there were plateau model forms, and the form
+        found by type is for lines of float64.
+        """
+        single = hl.literal([1, 2], hl.tarray(element_type))
+        several = hl.literal([[1, 2], [0, 4]], hl.tarray(hl.tarray(element_type)))
+        mu = hl.float64(0.5)
+
+        assert hl.eval(apply_plateau_models(mu, single)) == pytest.approx(2.0)
+        assert hl.eval(apply_plateau_models(mu, several, "linear")) == pytest.approx(
+            [2.0, 2.0]
+        )
+
+    @pytest.mark.parametrize("plateau_model_form", [[], {}])
+    def test_no_plateau_model_forms(self, plateau_model_form: Any) -> None:
+        """Test that an empty list or dict of forms raises, as in ``build_models``."""
+        models = hl.literal(hl.Struct(linear=[0.1, 2.0]))
+        with pytest.raises(ValueError, match="at least one form"):
+            apply_plateau_models(hl.float64(0.5), models, plateau_model_form)
+
+    def test_custom_form_of_integer_models(self) -> None:
+        """
+        Test that a form whose models are integer lines applies to its own models.
+
+        Lines of other numeric types are cast to float64 only when the form is found
+        by type or is the form of float64 lines, so the cast doesn't change a form's
+        own model type.
+        """
+        integer_lines = PlateauModelForm(
+            model_type=hl.tarray(hl.tint32),
+            agg=lambda mu, observed, possible, weighted: hl.agg.take(hl.int32(0), 2),
+            apply=lambda model, mu: model[0] + model[1] * mu,
+        )
+        models = hl.literal([3, 1], hl.tarray(hl.tint32))
+
+        result = hl.eval(apply_plateau_models(hl.float64(0.5), models, integer_lines))
+
+        assert result == pytest.approx(3.5)
+
+    def test_single_exponential_model(self) -> None:
+        """Test that a struct of c, c0, and k gives 1 - c - c0 * exp(-k * mu)."""
+        result = hl.eval(
+            apply_plateau_models(
+                hl.float64(0.5), hl.literal(hl.Struct(c=0.1, c0=0.8, k=2.0))
+            )
+        )
+
+        assert result == pytest.approx(0.9 - 0.8 * math.exp(-1.0))
+
+    def test_array_of_exponential_models(self) -> None:
+        """Test that an array of exponential models returns one prediction per model."""
+        result = hl.eval(
+            apply_plateau_models(
+                hl.float64(0.5),
+                hl.literal(
+                    [hl.Struct(c=0.1, c0=0.8, k=2.0), hl.Struct(c=0.0, c0=1.0, k=1.0)]
+                ),
+            )
+        )
+
+        assert result == pytest.approx([0.9 - 0.8 * math.exp(-1.0), 1 - math.exp(-0.5)])
+
+    @pytest.mark.parametrize(
+        "plateau_models",
+        [hl.Struct(c=0.1, c0=0.8), [hl.Struct(a=1.0)], 0.5],
+    )
+    def test_invalid_model(self, plateau_models: Any) -> None:
+        """Test that a model of neither form raises."""
+        with pytest.raises(ValueError):
+            apply_plateau_models(hl.float64(0.5), hl.literal(plateau_models))
+
+    @pytest.mark.parametrize(
+        "plateau_models, plateau_model_form",
+        [
+            (hl.Struct(c=0.1, c0=0.8, k=5e7), "linear"),
+            ([hl.Struct(c=0.1, c0=0.8, k=5e7)], "linear"),
+            ([0.1, 2.0], "exponential"),
+            ([1, 2], "exponential"),
+        ],
+    )
+    def test_models_of_another_form(
+        self, plateau_models: Any, plateau_model_form: str
+    ) -> None:
+        """
+        Test that models of another form than the one passed raise.
+
+        Hail structs accept ``model[0]`` and ``model[1]``, so exponential models
+        applied as lines would otherwise give ``c + c0 * mu``.
+        """
+        with pytest.raises(ValueError, match="models of the given plateau model form"):
+            apply_plateau_models(
+                hl.float64(2e-8), hl.literal(plateau_models), plateau_model_form
+            )
 
 
 class TestCoverageCorrectionExpr:
@@ -1825,6 +3102,26 @@ class TestApplyModels:
 
         assert result.coverage_correction == pytest.approx(0.6)
         assert result.expected_variants == pytest.approx(3.3 * 0.6)
+        assert result.mu == pytest.approx(1.5 * 0.6)
+
+    def test_exponential_model_with_coverage_model(self) -> None:
+        """Test that an exponential plateau model is applied with the coverage model."""
+        result = hl.eval(
+            apply_models(
+                hl.float64(0.5),
+                hl.literal(hl.Struct(c=0.1, c0=0.8, k=2.0)),
+                hl.int64(3),
+                coverage_model=(0.5, 0.01),
+                coverage_expr=hl.int32(10),
+                cpg_expr=hl.bool(False),
+                log10_coverage=False,
+            )
+        )
+
+        ppo = 0.9 - 0.8 * math.exp(-1.0)
+        assert result.predicted_proportion_observed == pytest.approx(ppo)
+        assert result.coverage_correction == pytest.approx(0.6)
+        assert result.expected_variants == pytest.approx(ppo * 3 * 0.6)
         assert result.mu == pytest.approx(1.5 * 0.6)
 
     def test_max_coverage_correction(self) -> None:

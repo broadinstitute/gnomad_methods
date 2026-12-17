@@ -11,7 +11,8 @@ re-exported here, so the old import path still works:
 - ``counts``: observed and possible variant counts and their sums by group.
 - ``grouping``: consequence groups, VEP grouping fields, and genetic ancestry
   downsamplings.
-- ``models``: building and applying the plateau and coverage models.
+- ``models``: the plateau model forms, and building and applying the plateau and
+  coverage models.
 - ``metrics``: pLI, the o/e confidence interval, z-scores, flags, and GENCODE
   annotations.
 - ``ranking``: ranks and percentile bins.
@@ -65,6 +66,9 @@ from gnomad.utils.constraint.metrics import (
     oe_confidence_interval,
 )
 from gnomad.utils.constraint.models import (
+    PLATEAU_MODEL_FORMS,
+    PlateauModelForm,
+    PlateauModelForms,
     apply_models,
     apply_plateau_models,
     build_coverage_model,
@@ -72,6 +76,8 @@ from gnomad.utils.constraint.models import (
     build_plateau_models,
     calibration_model_group_expr,
     coverage_correction_expr,
+    get_plateau_model_form,
+    get_plateau_models_for_group,
 )
 from gnomad.utils.constraint.ranking import (
     annotate_bins_by_threshold,
@@ -123,6 +129,11 @@ __all__ = [
     "get_constraint_grouping_expr",
     "annotate_exploded_vep_for_constraint_groupings",
     "calibration_model_group_expr",
+    "PLATEAU_MODEL_FORMS",
+    "PlateauModelForm",
+    "PlateauModelForms",
+    "get_plateau_model_form",
+    "get_plateau_models_for_group",
     "build_models",
     "build_plateau_models",
     "build_coverage_model",

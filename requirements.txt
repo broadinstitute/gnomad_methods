@@ -7,9 +7,7 @@ ga4gh.vrs==2.2.0
 # hang again in test_transcript_annotation.py, exclude 0.2.140 too.
 hail!=0.2.139
 hdbscan
-ipywidgets
 networkx
 scikit-learn>=1.2
 scipy
 slackclient==2.5.0
-statsmodels

@@ -1,0 +1,8 @@
+# Needed only to run the tests. Install after requirements.txt and requirements-dev.txt.
+# Kept out of requirements-dev.txt so that lock does not pin numpy, scipy and pandas,
+# and the tests run on the versions the Hail install resolves to.
+statsmodels==0.15.0 # tests/utils/test_regional_mutation_rate.py checks fits against it
+# statsmodels dependencies that the Hail install does not already bring in.
+formulaic==1.2.2
+interface-meta==2.0.1
+patsy==1.0.3

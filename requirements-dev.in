@@ -1,7 +1,7 @@
 # The dev toolchain needs Python >=3.11 (filelock 4.x, platformdirs 4.13+); the package
 # itself still supports the python_requires in setup.py. CI runs 3.11.
 # Used to create the requirements-dev.txt file
-# Note: `pip-compile requirements-dev.in` needs to be run before changes in requirements-dev.in are reflected in
+# Note: `pip-compile --no-strip-extras requirements-dev.in` needs to be run before changes in requirements-dev.in are reflected in
 # requirements-dev.txt, which is used for GitHub Actions
 black==26.10.1 # This should be kept in sync with the version in .pre-commit-config.yaml
 isort==5.12.0 # This should be kept in sync with the version in .pre-commit-config.yaml
@@ -10,3 +10,6 @@ pre-commit
 pydocstyle==6.3.0 # This should be kept in sync with the version in .pre-commit-config.yaml
 pylint>=2.13.5
 pytest
+# pylint and black only set a lower bound on these two; Hail and typer need newer versions.
+dill>=0.4.0,<0.5
+click>=8.2.1

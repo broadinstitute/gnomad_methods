@@ -5,7 +5,7 @@
 - Install development dependencies.
 
   ```
-  python3 -m pip install -r requirements-dev.txt
+  python3 -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt
   ```
 
 - Install [pre-commit](https://pre-commit.com/) hooks.
@@ -85,7 +85,8 @@ https://packaging.python.org/guides/distributing-packages-using-setuptools/#pack
   https://packaging.python.org/guides/distributing-packages-using-setuptools/#semantic-versioning-preferred
 
 - Once the version has been updated in the main branch on GitHub, tag the release.
-  The version tag should be applied to a commit on the main branch.
+  The version tag must be applied to a commit on the main branch; the release
+  workflow fails otherwise.
 
   The version number in the tag must match the version number in setup.py.
 

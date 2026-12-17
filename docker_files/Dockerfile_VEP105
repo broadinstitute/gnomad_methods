@@ -11,7 +11,9 @@ RUN wget -q https://cpan.metacpan.org/authors/id/I/IS/ISHIGAKI/DBD-SQLite-1.78.t
   cpanm --mirror https://cpan.metacpan.org --mirror-only ./DBD-SQLite-1.78.tar.gz && \
   rm DBD-SQLite-1.78.tar.gz
 
-RUN wget https://github.com/samtools/samtools/releases/download/1.7/samtools-1.7.tar.bz2 &&   tar xjvf samtools-1.7.tar.bz2 &&   cd samtools-1.7 &&   make && make install
+RUN wget -q https://github.com/samtools/samtools/releases/download/1.7/samtools-1.7.tar.bz2 && \
+  echo "e7b09673176aa32937abd80f95f432809e722f141b5342186dfef6a53df64ca1  samtools-1.7.tar.bz2" | sha256sum -c - && \
+  tar xjvf samtools-1.7.tar.bz2 && cd samtools-1.7 && make && make install
 
 WORKDIR /opt/vep/
 

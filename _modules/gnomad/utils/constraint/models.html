@@ -1,0 +1,1312 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gnomad.utils.constraint.models &mdash; gnomad master documentation</title>
+      <link rel="stylesheet" href="../../../../_static/pygments.css" type="text/css" />
+      <link rel="stylesheet" href="../../../../_static/css/theme.css" type="text/css" />
+      <link rel="stylesheet" href="../../../../_static/theme_overrides.css" type="text/css" />
+  <!--[if lt IE 9]>
+    <script src="../../../../_static/js/html5shiv.min.js"></script>
+  <![endif]-->
+  
+        <script src="../../../../_static/jquery.js"></script>
+        <script src="../../../../_static/_sphinx_javascript_frameworks_compat.js"></script>
+        <script data-url_root="../../../../" id="documentation_options" src="../../../../_static/documentation_options.js"></script>
+        <script src="../../../../_static/doctools.js"></script>
+        <script src="../../../../_static/sphinx_highlight.js"></script>
+    <script src="../../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../../index.html" class="icon icon-home">
+            gnomad
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../../getting_started.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../examples/index.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../api_reference/index.html">API Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../resource_sources.html">Resource Sources</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/broadinstitute/gnomad_methods/releases">Change Log</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../../index.html">gnomad</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../../index.html">Module code</a></li>
+      <li class="breadcrumb-item active">gnomad.utils.constraint.models</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for gnomad.utils.constraint.models</h1><div class="highlight"><pre>
+<span></span><span class="sd">&quot;&quot;&quot;Functions to build and apply the plateau and coverage models.&quot;&quot;&quot;</span>
+
+<span class="kn">import</span> <span class="nn">logging</span>
+<span class="kn">from</span> <span class="nn">typing</span> <span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
+
+<span class="kn">import</span> <span class="nn">hail</span> <span class="k">as</span> <span class="nn">hl</span>
+<span class="kn">import</span> <span class="nn">numpy</span> <span class="k">as</span> <span class="nn">np</span>
+<span class="kn">import</span> <span class="nn">scipy.optimize</span>
+<span class="kn">from</span> <span class="nn">scipy.special</span> <span class="kn">import</span> <span class="n">expit</span><span class="p">,</span> <span class="n">logit</span><span class="p">,</span> <span class="n">xlogy</span>  <span class="c1"># pylint: disable=no-name-in-module</span>
+
+<span class="kn">from</span> <span class="nn">gnomad.utils.constraint.constants</span> <span class="kn">import</span> <span class="n">COVERAGE_CUTOFF</span>
+<span class="kn">from</span> <span class="nn">gnomad.utils.constraint.context</span> <span class="kn">import</span> <span class="n">annotate_mutation_type</span>
+<span class="kn">from</span> <span class="nn">gnomad.utils.constraint.counts</span> <span class="kn">import</span> <span class="n">_build_sum_agg_struct</span>
+
+<span class="n">logging</span><span class="o">.</span><span class="n">basicConfig</span><span class="p">(</span>
+    <span class="nb">format</span><span class="o">=</span><span class="s2">&quot;</span><span class="si">%(asctime)s</span><span class="s2"> (</span><span class="si">%(name)s</span><span class="s2"> </span><span class="si">%(lineno)s</span><span class="s2">): </span><span class="si">%(message)s</span><span class="s2">&quot;</span><span class="p">,</span>
+    <span class="n">datefmt</span><span class="o">=</span><span class="s2">&quot;%m/</span><span class="si">%d</span><span class="s2">/%Y %I:%M:%S %p&quot;</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="s2">&quot;constraint_utils&quot;</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">setLevel</span><span class="p">(</span><span class="n">logging</span><span class="o">.</span><span class="n">INFO</span><span class="p">)</span>
+
+<span class="n">_EXPONENTIAL_PLATEAU_STARTING_POINTS</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
+    <span class="p">(</span><span class="n">c</span><span class="p">,</span> <span class="mf">0.9</span><span class="p">,</span> <span class="n">k_mean_mu</span><span class="p">)</span> <span class="k">for</span> <span class="n">c</span> <span class="ow">in</span> <span class="p">(</span><span class="mf">0.02</span><span class="p">,</span> <span class="mf">0.2</span><span class="p">)</span> <span class="k">for</span> <span class="n">k_mean_mu</span> <span class="ow">in</span> <span class="p">(</span><span class="mf">0.1</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="mf">10.0</span><span class="p">)</span>
+<span class="p">)</span>
+<span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">Starting points of the exponential plateau model fit.</span>
+
+<span class="sd">Each is ``(c, c0 / (1 - c), k * mean_mu)``, where ``mean_mu`` is the mean mutation</span>
+<span class="sd">rate over possible variants, so the starting points don&#39;t depend on the units of the</span>
+<span class="sd">mutation rate. They pair two values of ``c`` with ``k * mean_mu`` of 0.1, 1, and 10.</span>
+<span class="sd">``k * mean_mu`` is smaller for smaller cohorts, such as downsamplings, but the fit</span>
+<span class="sd">moves far from its starting points, and the best of the six fits is kept.</span>
+<span class="sd">&quot;&quot;&quot;</span>
+
+
+<div class="viewcode-block" id="PlateauModelForm"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.PlateauModelForm">[docs]</a><span class="k">class</span> <span class="nc">PlateauModelForm</span><span class="p">(</span><span class="n">NamedTuple</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Form of a plateau model: how to build it and how to apply it.</span>
+
+<span class="sd">    ``build_plateau_models`` runs ``agg`` for each model group (and frequency entry).</span>
+<span class="sd">    For a form that an aggregation can&#39;t fit, ``agg`` collects the data and</span>
+<span class="sd">    ``build_models`` calls ``fit`` on the driver to get each model. Use</span>
+<span class="sd">    ``get_plateau_model_form`` to get a form with its weighting or grouping changed.</span>
+
+<span class="sd">    :ivar model_type: Hail type of one model.</span>
+<span class="sd">    :ivar agg: Aggregation that builds a model from the mutation rate, observed</span>
+<span class="sd">        variants, and possible variants expressions and the ``weighted`` flag.</span>
+<span class="sd">    :ivar apply: Function of a model and a mutation rate expression that returns the</span>
+<span class="sd">        predicted proportion observed.</span>
+<span class="sd">    :ivar fit: Function that returns the model, for a form fit on the driver. It gets</span>
+<span class="sd">        the evaluated value of ``agg`` for one model group and frequency entry, the</span>
+<span class="sd">        ``weighted`` flag, and a label naming the model group and frequency entry</span>
+<span class="sd">        (for its messages). Default is None.</span>
+<span class="sd">    :ivar weighted: Whether to weight each point by its possible variants when</span>
+<span class="sd">        building the models. Default is False.</span>
+<span class="sd">    :ivar model_group_fields: Fields of the model group to fit one model per. Default</span>
+<span class="sd">        is None, which uses all of them. Ignored when ``build_plateau_models`` has no</span>
+<span class="sd">        model group. Each point is still a context in one full model group, so a</span>
+<span class="sd">        context in several of the merged groups is several points: for a weighted</span>
+<span class="sd">        fit that&#39;s the same as pooling its counts, but unweighted (as for the</span>
+<span class="sd">        default lines), each counts as a full point, unlike narrowing</span>
+<span class="sd">        ``model_group_expr``.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+
+    <span class="n">model_type</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">HailType</span>
+    <span class="n">agg</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">]</span>
+    <span class="n">apply</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span>
+        <span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">],</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span>
+    <span class="p">]</span>
+    <span class="n">fit</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[</span><span class="n">Any</span><span class="p">,</span> <span class="nb">bool</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">weighted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="n">model_group_fields</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span></div>
+
+
+<span class="n">PlateauModelForms</span> <span class="o">=</span> <span class="n">Union</span><span class="p">[</span>
+    <span class="nb">str</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">,</span> <span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">]]</span>
+<span class="p">]</span>
+<span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">One plateau model form, or several: a list of names in ``PLATEAU_MODEL_FORMS``, or a</span>
+<span class="sd">dict of forms (or their names) by name.</span>
+<span class="sd">&quot;&quot;&quot;</span>
+
+
+<div class="viewcode-block" id="calibration_model_group_expr"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.calibration_model_group_expr">[docs]</a><span class="k">def</span> <span class="nf">calibration_model_group_expr</span><span class="p">(</span>
+    <span class="n">exomes_coverage_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int32Expression</span><span class="p">,</span>
+    <span class="n">cpg_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">BooleanExpression</span><span class="p">,</span>
+    <span class="n">low_cov_cutoff</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">high_cov_cutoff</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">COVERAGE_CUTOFF</span><span class="p">,</span>
+    <span class="n">upper_cov_cutoff</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">skip_coverage_model</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">additional_grouping_exprs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StringExpression</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">cpg_in_high_only</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Get the calibration model grouping annotation for a variant.</span>
+
+<span class="sd">    The calibration model expression is a struct with the following fields:</span>
+
+<span class="sd">        - high_or_low_coverage: Whether the variant belongs to the high or low coverage</span>
+<span class="sd">          calibration model. The variant is assigned to the high coverage model if the</span>
+<span class="sd">          exome coverage is greater than or equal to &#39;high_cov_cutoff&#39; and less than or</span>
+<span class="sd">          equal to &#39;upper_cov_cutoff&#39; (if provided). The variant is assigned to the low</span>
+<span class="sd">          coverage model if `skip_coverage_model` is False and the exome coverage is</span>
+<span class="sd">          greater than &#39;low_cov_cutoff&#39; (if provided) and less than &#39;high_cov_cutoff&#39;.</span>
+<span class="sd">        - model_group: Struct of the fields the models are grouped by:</span>
+
+<span class="sd">            - cpg: Whether the variant is a CpG (`cpg_expr`).</span>
+<span class="sd">            - Any fields in `additional_grouping_exprs` (e.g. ``genomic_region``).</span>
+
+<span class="sd">    The expression is missing for variants that belong to neither model.</span>
+
+<span class="sd">    :param exomes_coverage_expr: Exome coverage expression.</span>
+<span class="sd">    :param cpg_expr: CpG expression.</span>
+<span class="sd">    :param low_cov_cutoff: Low coverage cutoff. Default is None.</span>
+<span class="sd">    :param high_cov_cutoff: High coverage cutoff. Default is COVERAGE_CUTOFF.</span>
+<span class="sd">    :param upper_cov_cutoff: Upper coverage cutoff. Default is None.</span>
+<span class="sd">    :param skip_coverage_model: Whether to skip the coverage model. Default is False.</span>
+<span class="sd">    :param additional_grouping_exprs: Optional Dictionary of additional expressions to</span>
+<span class="sd">        group by. Default is None.</span>
+<span class="sd">    :param cpg_in_high_only: Whether to only include `cpg_expr` in the model grouping</span>
+<span class="sd">        for the high coverage model. Default is False.</span>
+<span class="sd">    :return: StructExpression with ``high_or_low_coverage`` and ``model_group``</span>
+<span class="sd">        fields.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">high_cov_expr</span> <span class="o">=</span> <span class="n">exomes_coverage_expr</span> <span class="o">&gt;=</span> <span class="n">high_cov_cutoff</span>
+    <span class="k">if</span> <span class="n">upper_cov_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">high_cov_expr</span> <span class="o">&amp;=</span> <span class="n">exomes_coverage_expr</span> <span class="o">&lt;=</span> <span class="n">upper_cov_cutoff</span>
+
+    <span class="c1"># Sites above `upper_cov_cutoff` fail the high coverage check, so the upper bound</span>
+    <span class="c1"># on low coverage keeps them out of both models.</span>
+    <span class="n">low_cov_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">bool</span><span class="p">(</span><span class="kc">False</span><span class="p">)</span> <span class="k">if</span> <span class="n">skip_coverage_model</span> <span class="k">else</span> <span class="n">hl</span><span class="o">.</span><span class="n">bool</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">low_cov_expr</span> <span class="o">&amp;=</span> <span class="n">exomes_coverage_expr</span> <span class="o">&lt;</span> <span class="n">high_cov_cutoff</span>
+    <span class="k">if</span> <span class="n">low_cov_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">low_cov_expr</span> <span class="o">&amp;=</span> <span class="n">exomes_coverage_expr</span> <span class="o">&gt;</span> <span class="n">low_cov_cutoff</span>
+
+    <span class="c1"># Define whether the variant should be included in the high or low coverage model.</span>
+    <span class="n">model_expr</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">case</span><span class="p">()</span><span class="o">.</span><span class="n">when</span><span class="p">(</span><span class="n">high_cov_expr</span><span class="p">,</span> <span class="s2">&quot;high&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">when</span><span class="p">(</span><span class="n">low_cov_expr</span><span class="p">,</span> <span class="s2">&quot;low&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">or_missing</span><span class="p">()</span>
+    <span class="p">)</span>
+
+    <span class="n">cpg_expr</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">or_missing</span><span class="p">(</span><span class="n">model_expr</span> <span class="o">==</span> <span class="s2">&quot;high&quot;</span><span class="p">,</span> <span class="n">cpg_expr</span><span class="p">)</span> <span class="k">if</span> <span class="n">cpg_in_high_only</span> <span class="k">else</span> <span class="n">cpg_expr</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">or_missing</span><span class="p">(</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">model_expr</span><span class="p">),</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+            <span class="n">high_or_low_coverage</span><span class="o">=</span><span class="n">model_expr</span><span class="p">,</span>
+            <span class="n">model_group</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+                <span class="n">cpg</span><span class="o">=</span><span class="n">cpg_expr</span><span class="p">,</span>
+                <span class="o">**</span><span class="p">(</span><span class="n">additional_grouping_exprs</span> <span class="ow">or</span> <span class="p">{}),</span>
+            <span class="p">),</span>
+        <span class="p">),</span>
+    <span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="build_models"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.build_models">[docs]</a><span class="k">def</span> <span class="nf">build_models</span><span class="p">(</span>
+    <span class="n">ht</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">Table</span><span class="p">,</span>
+    <span class="n">coverage_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int32Expression</span><span class="p">,</span>
+    <span class="n">weighted</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">keys</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="s2">&quot;context&quot;</span><span class="p">,</span>
+        <span class="s2">&quot;ref&quot;</span><span class="p">,</span>
+        <span class="s2">&quot;alt&quot;</span><span class="p">,</span>
+        <span class="s2">&quot;methylation_level&quot;</span><span class="p">,</span>
+    <span class="p">),</span>
+    <span class="n">model_group_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">high_cov_definition</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">COVERAGE_CUTOFF</span><span class="p">,</span>
+    <span class="n">upper_cov_cutoff</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">skip_coverage_model</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">log10_coverage</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">additional_grouping</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">PlateauModelForms</span> <span class="o">=</span> <span class="s2">&quot;linear&quot;</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span>
+    <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayNumericExpression</span><span class="p">],</span>
+    <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">DictExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">],</span>
+<span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Build coverage and plateau models.</span>
+
+<span class="sd">    This function builds models (plateau_models) to calibrate mutation rate estimates</span>
+<span class="sd">    against the proportion observed of each substitution, context, and methylation</span>
+<span class="sd">    level in `ht`, one per model group (``model_group`` of ``model_group_expr``) and</span>
+<span class="sd">    frequency entry.</span>
+
+<span class="sd">    With the default grouping, two plateau models are fit, one for CpG transitions,</span>
+<span class="sd">    and one for the remainder of sites (transversions and non CpG transitions).</span>
+
+<span class="sd">    The plateau models only consider high coverage sites, or sites above a median</span>
+<span class="sd">    coverage of `high_cov_definition` and median coverage below `upper_cov_cutoff`.</span>
+
+<span class="sd">    Plateau model: adjusts proportion of expected variation based on location in the</span>
+<span class="sd">    genome and CpG status.</span>
+
+<span class="sd">    The x and y of the plateau models:</span>
+<span class="sd">        - x: `mu_snp` - mutation rate</span>
+<span class="sd">        - y: proportion observed (&#39;observed_variants&#39; / &#39;possible_variants&#39;)</span>
+
+<span class="sd">    ``plateau_model_form`` sets the form of the plateau models, linear by default (see</span>
+<span class="sd">    ``PLATEAU_MODEL_FORMS``). A form that an aggregation can&#39;t fit, such as</span>
+<span class="sd">    &quot;exponential&quot;, is fit on the driver, so ``build_models`` then evaluates the</span>
+<span class="sd">    aggregation of ``ht`` when it is called. Several forms can be built in the same</span>
+<span class="sd">    pass, to compare or apply them side by side, each with its own weighting and</span>
+<span class="sd">    grouping (see ``get_plateau_model_form``).</span>
+
+<span class="sd">    This function also builds models (coverage models) to calibrate the proportion of</span>
+<span class="sd">    expected variation at low coverage sites (sites below `high_cov_definition`).</span>
+
+<span class="sd">    The coverage models are built by creating a scaling factor across all high coverage</span>
+<span class="sd">    sites, applying this ratio to the low coverage sites, and running a linear</span>
+<span class="sd">    regression.</span>
+
+<span class="sd">    Coverage model: corrects proportion of expected variation at low coverage sites.</span>
+<span class="sd">    Low coverage sites are defined as sites with median coverage &lt; `high_cov_definition`.</span>
+
+<span class="sd">    The x and y of the coverage model:</span>
+
+<span class="sd">        - x: groupings of exome coverage at low coverage sites (log10 transformed if</span>
+<span class="sd">          requested)</span>
+<span class="sd">        - y: sum(&#39;observed_variants&#39;) / (``high_coverage_scale_factor`` *</span>
+<span class="sd">          sum(&#39;possible_variants&#39; * &#39;mu_snp&#39;)) at low coverage sites</span>
+
+<span class="sd">    ``high_coverage_scale_factor`` = sum(&#39;observed_variants&#39;) /</span>
+<span class="sd">    sum(&#39;possible_variants&#39; * &#39;mu_snp&#39;) at high coverage sites</span>
+
+<span class="sd">    .. note::</span>
+
+<span class="sd">        This function expects that the input Table (`ht`) contains only high quality</span>
+<span class="sd">        synonymous variants below 0.1% frequency.</span>
+
+<span class="sd">    The following fields are expected in `ht`:</span>
+
+<span class="sd">        - context: trinucleotide genomic context.</span>
+<span class="sd">        - ref: the reference allele.</span>
+<span class="sd">        - alt: the alternate allele.</span>
+<span class="sd">        - methylation_level: methylation level.</span>
+<span class="sd">        - mu_snp: mutation rate.</span>
+<span class="sd">        - cpg: whether the variant is a CpG.</span>
+<span class="sd">        - observed_variants: the number of observed variants in the dataset for each</span>
+<span class="sd">          variant. Note that the term &quot;variant&quot; here refers to a specific substitution,</span>
+<span class="sd">          context, methylation level, and coverage combination.</span>
+<span class="sd">        - possible_variants: the number of possible variants in the dataset for each</span>
+<span class="sd">          variant.</span>
+
+<span class="sd">    :param ht: Input Table.</span>
+<span class="sd">    :param coverage_expr: Expression that defines the coverage metric.</span>
+<span class="sd">    :param weighted: Whether to weight each point of the plateau models by its</span>
+<span class="sd">        &#39;possible_variants&#39;. True or False applies to every form. Default is None,</span>
+<span class="sd">        which keeps each form&#39;s ``weighted``: the lines are unweighted and the</span>
+<span class="sd">        exponential models are weighted.</span>
+<span class="sd">    :param keys: Annotations used to group observed and possible variant counts.</span>
+<span class="sd">        Default is (&quot;context&quot;, &quot;ref&quot;, &quot;alt&quot;, &quot;methylation_level&quot;).</span>
+<span class="sd">    :param model_group_expr: Expression with ``high_or_low_coverage`` and</span>
+<span class="sd">        ``model_group`` annotations to group variants into high or low coverage models.</span>
+<span class="sd">        If ``model_group`` includes a ``genomic_region`` field, the coverage model is</span>
+<span class="sd">        built only on sites where it is &quot;autosome_or_par&quot;; otherwise all sites are</span>
+<span class="sd">        used. If not provided, the ``calibration_model_group_expr`` function is used to</span>
+<span class="sd">        define the grouping, which does not include ``genomic_region``.</span>
+<span class="sd">    :param high_cov_definition: Coverage threshold for high/low classification.</span>
+<span class="sd">        Sites with coverage above this cutoff are considered well covered. Default is</span>
+<span class="sd">        ``COVERAGE_CUTOFF``.</span>
+<span class="sd">    :param upper_cov_cutoff: Upper coverage cutoff. Sites with coverage above this</span>
+<span class="sd">        cutoff are excluded from the high coverage Table. Default is None.</span>
+<span class="sd">    :param skip_coverage_model: Whether to skip generating the coverage model. If set</span>
+<span class="sd">        to True, None is returned instead of the coverage model. Default is False.</span>
+<span class="sd">    :param log10_coverage: Whether to convert coverage sites with log10 when building</span>
+<span class="sd">        the coverage model. Default is True.</span>
+<span class="sd">    :param additional_grouping: Additional annotations to group by before</span>
+<span class="sd">        counting the observed and possible variants. Default is ().</span>
+<span class="sd">    :param plateau_model_form: Form of the plateau models, or its name in</span>
+<span class="sd">        ``PLATEAU_MODEL_FORMS``, or several forms (see ``PlateauModelForms``). Default</span>
+<span class="sd">        is &quot;linear&quot;.</span>
+<span class="sd">    :return: Tuple of (coverage model, plateau models). The coverage model is an</span>
+<span class="sd">        ``[intercept, slope]`` ArrayNumericExpression, or None when</span>
+<span class="sd">        ``skip_coverage_model`` is True; it is the same for every plateau model form.</span>
+<span class="sd">        The plateau models are a DictExpression of each model group&#39;s model, which is</span>
+<span class="sd">        an array of models, one per frequency entry, when the counts are arrays. A form</span>
+<span class="sd">        with ``model_group_fields`` is keyed by those fields only. With several forms,</span>
+<span class="sd">        they are a struct of each form&#39;s models by name.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">several_forms</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">dict</span><span class="p">))</span>
+    <span class="k">if</span> <span class="n">several_forms</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">plateau_model_form</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;plateau_model_form must have at least one form.&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+        <span class="n">plateau_model_form</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">name</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">plateau_model_form</span><span class="p">}</span>
+    <span class="k">elif</span> <span class="ow">not</span> <span class="n">several_forms</span><span class="p">:</span>
+        <span class="n">plateau_model_form</span> <span class="o">=</span> <span class="p">{</span><span class="s2">&quot;plateau&quot;</span><span class="p">:</span> <span class="n">plateau_model_form</span><span class="p">}</span>
+    <span class="n">forms</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="n">name</span><span class="p">:</span> <span class="n">get_plateau_model_form</span><span class="p">(</span><span class="n">form</span><span class="p">,</span> <span class="n">weighted</span><span class="o">=</span><span class="n">weighted</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+    <span class="p">}</span>
+
+    <span class="k">if</span> <span class="n">model_group_expr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># Define whether the variant should be included in the high or low coverage</span>
+        <span class="c1"># model.</span>
+        <span class="n">model_group_expr</span> <span class="o">=</span> <span class="n">calibration_model_group_expr</span><span class="p">(</span>
+            <span class="n">coverage_expr</span><span class="p">,</span>
+            <span class="n">ht</span><span class="o">.</span><span class="n">cpg</span><span class="p">,</span>
+            <span class="n">low_cov_cutoff</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+            <span class="n">high_cov_cutoff</span><span class="o">=</span><span class="n">high_cov_definition</span><span class="p">,</span>
+            <span class="n">upper_cov_cutoff</span><span class="o">=</span><span class="n">upper_cov_cutoff</span><span class="p">,</span>
+            <span class="n">skip_coverage_model</span><span class="o">=</span><span class="n">skip_coverage_model</span><span class="p">,</span>
+            <span class="n">cpg_in_high_only</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="p">)</span>
+
+    <span class="n">grouping</span> <span class="o">=</span> <span class="n">keys</span> <span class="o">+</span> <span class="n">additional_grouping</span>
+    <span class="n">mu_type_fields</span> <span class="o">=</span> <span class="p">(</span><span class="s2">&quot;cpg&quot;</span><span class="p">,</span> <span class="s2">&quot;transition&quot;</span><span class="p">,</span> <span class="s2">&quot;mutation_type&quot;</span><span class="p">,</span> <span class="s2">&quot;mutation_type_model&quot;</span><span class="p">)</span>
+    <span class="c1"># all() accepts a generator expression directly (no list needed) and</span>
+    <span class="c1"># short-circuits on the first False.</span>
+    <span class="n">has_mu_type</span> <span class="o">=</span> <span class="nb">all</span><span class="p">(</span><span class="n">x</span> <span class="ow">in</span> <span class="n">ht</span><span class="o">.</span><span class="n">row</span> <span class="k">for</span> <span class="n">x</span> <span class="ow">in</span> <span class="n">mu_type_fields</span><span class="p">)</span>
+    <span class="n">grouping</span> <span class="o">+=</span> <span class="n">mu_type_fields</span> <span class="k">if</span> <span class="n">has_mu_type</span> <span class="k">else</span> <span class="p">()</span>
+
+    <span class="n">grouping_exprs</span> <span class="o">=</span> <span class="p">{</span><span class="s2">&quot;build_model&quot;</span><span class="p">:</span> <span class="n">model_group_expr</span><span class="p">}</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">skip_coverage_model</span><span class="p">:</span>
+        <span class="n">grouping_exprs</span><span class="p">[</span><span class="s2">&quot;exomes_coverage&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">or_missing</span><span class="p">(</span>
+            <span class="n">model_group_expr</span><span class="o">.</span><span class="n">high_or_low_coverage</span> <span class="o">==</span> <span class="s2">&quot;low&quot;</span><span class="p">,</span> <span class="n">coverage_expr</span>
+        <span class="p">)</span>
+
+    <span class="c1"># Collapse per-site rows into one row per (context, ref, alt,</span>
+    <span class="c1"># methylation_level, …) group with summed observed/possible counts.</span>
+    <span class="c1"># model_group_expr and (optionally) exomes_coverage are carried along so</span>
+    <span class="c1"># that plateau and coverage models can be built on the grouped table.</span>
+    <span class="c1"># mu_snp is identical for all rows within a group so grabbing one value suffices.</span>
+    <span class="n">ht</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">ht</span><span class="o">.</span><span class="n">group_by</span><span class="p">(</span><span class="o">*</span><span class="n">grouping</span><span class="p">,</span> <span class="o">**</span><span class="n">grouping_exprs</span><span class="p">)</span>
+        <span class="o">.</span><span class="n">aggregate</span><span class="p">(</span>
+            <span class="n">mu_snp</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">take</span><span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">mu_snp</span><span class="p">,</span> <span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">],</span>
+            <span class="o">**</span><span class="n">_build_sum_agg_struct</span><span class="p">(</span>
+                <span class="n">fields_to_sum</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;observed_variants&quot;</span><span class="p">,</span> <span class="s2">&quot;possible_variants&quot;</span><span class="p">],</span> <span class="n">t</span><span class="o">=</span><span class="n">ht</span>
+            <span class="p">),</span>
+        <span class="p">)</span>
+        <span class="o">.</span><span class="n">key_by</span><span class="p">(</span><span class="o">*</span><span class="n">keys</span><span class="p">)</span>
+    <span class="p">)</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">has_mu_type</span><span class="p">:</span>
+        <span class="n">ht</span> <span class="o">=</span> <span class="n">annotate_mutation_type</span><span class="p">(</span><span class="n">ht</span><span class="p">)</span>
+
+    <span class="c1"># Build plateau models.</span>
+    <span class="n">is_high_expr</span> <span class="o">=</span> <span class="n">ht</span><span class="o">.</span><span class="n">build_model</span><span class="o">.</span><span class="n">high_or_low_coverage</span> <span class="o">==</span> <span class="s2">&quot;high&quot;</span>
+    <span class="n">agg_expr</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s2">&quot;plateau&quot;</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">filter</span><span class="p">(</span>
+            <span class="n">is_high_expr</span><span class="p">,</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+                <span class="o">**</span><span class="p">{</span>
+                    <span class="n">name</span><span class="p">:</span> <span class="n">build_plateau_models</span><span class="p">(</span>
+                        <span class="n">ht</span><span class="o">.</span><span class="n">mu_snp</span><span class="p">,</span>
+                        <span class="n">ht</span><span class="o">.</span><span class="n">observed_variants</span><span class="p">,</span>
+                        <span class="n">ht</span><span class="o">.</span><span class="n">possible_variants</span><span class="p">,</span>
+                        <span class="n">model_group_expr</span><span class="o">=</span><span class="n">ht</span><span class="o">.</span><span class="n">build_model</span><span class="o">.</span><span class="n">model_group</span><span class="p">,</span>
+                        <span class="n">plateau_model_form</span><span class="o">=</span><span class="n">form</span><span class="p">,</span>
+                    <span class="p">)</span>
+                    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">forms</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+                <span class="p">}</span>
+            <span class="p">),</span>
+        <span class="p">)</span>
+    <span class="p">}</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">skip_coverage_model</span><span class="p">:</span>
+        <span class="c1"># The coverage model is only built using the full dataset observed variants</span>
+        <span class="c1"># so use the first element if the observed_variants is an array.</span>
+        <span class="n">obs_is_array</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">observed_variants</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">)</span>
+        <span class="n">obs_expr</span> <span class="o">=</span> <span class="n">ht</span><span class="o">.</span><span class="n">observed_variants</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="n">obs_is_array</span> <span class="k">else</span> <span class="n">ht</span><span class="o">.</span><span class="n">observed_variants</span>
+
+        <span class="c1"># Restrict the coverage model to autosome/PAR sites when the model grouping</span>
+        <span class="c1"># includes a genomic region, otherwise use all sites.</span>
+        <span class="n">model_group</span> <span class="o">=</span> <span class="n">ht</span><span class="o">.</span><span class="n">build_model</span><span class="o">.</span><span class="n">model_group</span>
+        <span class="n">autosome_or_par_expr</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">model_group</span><span class="o">.</span><span class="n">genomic_region</span> <span class="o">==</span> <span class="s2">&quot;autosome_or_par&quot;</span>
+            <span class="k">if</span> <span class="s2">&quot;genomic_region&quot;</span> <span class="ow">in</span> <span class="n">model_group</span>
+            <span class="k">else</span> <span class="n">hl</span><span class="o">.</span><span class="n">bool</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span>
+        <span class="p">)</span>
+
+        <span class="c1"># Create a metric that represents the relative mutability of the exome calculated</span>
+        <span class="c1"># on high coverage sites and will be used as scaling factor when building the</span>
+        <span class="c1"># coverage model.</span>
+        <span class="n">agg_expr</span><span class="p">[</span><span class="s2">&quot;high_coverage_scale_factor&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">filter</span><span class="p">(</span>
+            <span class="n">is_high_expr</span> <span class="o">&amp;</span> <span class="n">autosome_or_par_expr</span><span class="p">,</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">obs_expr</span><span class="p">)</span> <span class="o">/</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">possible_variants</span> <span class="o">*</span> <span class="n">ht</span><span class="o">.</span><span class="n">mu_snp</span><span class="p">),</span>
+        <span class="p">)</span>
+
+        <span class="c1"># Get the observed variant count and mu_snp for low coverage sites.</span>
+        <span class="n">agg_expr</span><span class="p">[</span><span class="s2">&quot;coverage&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">filter</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">build_model</span><span class="o">.</span><span class="n">high_or_low_coverage</span> <span class="o">==</span> <span class="s2">&quot;low&quot;</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">autosome_or_par_expr</span><span class="p">,</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">group_by</span><span class="p">(</span>
+                <span class="n">ht</span><span class="o">.</span><span class="n">exomes_coverage</span><span class="p">,</span>
+                <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+                    <span class="n">obs</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">obs_expr</span><span class="p">),</span>
+                    <span class="n">mu_snp</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">possible_variants</span> <span class="o">*</span> <span class="n">ht</span><span class="o">.</span><span class="n">mu_snp</span><span class="p">),</span>
+                <span class="p">),</span>
+            <span class="p">),</span>
+        <span class="p">)</span>
+
+    <span class="n">models</span> <span class="o">=</span> <span class="n">ht</span><span class="o">.</span><span class="n">aggregate</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span><span class="o">**</span><span class="n">agg_expr</span><span class="p">),</span> <span class="n">_localize</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">driver_fits</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">form</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">forms</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">form</span><span class="o">.</span><span class="n">fit</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">}</span>
+    <span class="k">if</span> <span class="n">driver_fits</span><span class="p">:</span>
+        <span class="c1"># The aggregation collected these forms&#39; data; fit their models on the driver.</span>
+        <span class="n">local_models</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">eval</span><span class="p">(</span><span class="n">models</span><span class="p">)</span>
+        <span class="n">counts_are_arrays</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span>
+            <span class="n">ht</span><span class="o">.</span><span class="n">observed_variants</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span>
+        <span class="p">)</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">ht</span><span class="o">.</span><span class="n">possible_variants</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">)</span>
+        <span class="n">models</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">literal</span><span class="p">(</span><span class="n">local_models</span><span class="p">,</span> <span class="n">models</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+        <span class="n">models</span> <span class="o">=</span> <span class="n">models</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span>
+            <span class="n">plateau</span><span class="o">=</span><span class="n">models</span><span class="o">.</span><span class="n">plateau</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span>
+                <span class="o">**</span><span class="p">{</span>
+                    <span class="n">name</span><span class="p">:</span> <span class="n">_fit_plateau_models</span><span class="p">(</span>
+                        <span class="n">local_models</span><span class="o">.</span><span class="n">plateau</span><span class="p">[</span><span class="n">name</span><span class="p">],</span>
+                        <span class="n">models</span><span class="o">.</span><span class="n">plateau</span><span class="p">[</span><span class="n">name</span><span class="p">]</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">key_type</span><span class="p">,</span>
+                        <span class="n">form</span><span class="p">,</span>
+                        <span class="n">counts_are_arrays</span><span class="p">,</span>
+                        <span class="n">form_name</span><span class="o">=</span><span class="n">name</span> <span class="k">if</span> <span class="n">several_forms</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+                    <span class="p">)</span>
+                    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">driver_fits</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+                <span class="p">}</span>
+            <span class="p">)</span>
+        <span class="p">)</span>
+    <span class="n">plateau_models</span> <span class="o">=</span> <span class="n">models</span><span class="o">.</span><span class="n">plateau</span> <span class="k">if</span> <span class="n">several_forms</span> <span class="k">else</span> <span class="n">models</span><span class="o">.</span><span class="n">plateau</span><span class="p">[</span><span class="s2">&quot;plateau&quot;</span><span class="p">]</span>
+
+    <span class="c1"># Build coverage model.</span>
+    <span class="n">coverage_model</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">skip_coverage_model</span><span class="p">:</span>
+        <span class="n">coverage_model</span> <span class="o">=</span> <span class="n">models</span><span class="o">.</span><span class="n">coverage</span><span class="o">.</span><span class="n">map_values</span><span class="p">(</span>
+            <span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">x</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span>
+                <span class="n">low_coverage_oe</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">obs</span> <span class="o">/</span> <span class="p">(</span><span class="n">models</span><span class="o">.</span><span class="n">high_coverage_scale_factor</span> <span class="o">*</span> <span class="n">x</span><span class="o">.</span><span class="n">mu_snp</span><span class="p">)</span>
+            <span class="p">)</span>
+        <span class="p">)</span>
+
+        <span class="c1"># TODO: consider weighting here as well.</span>
+        <span class="n">coverage_model</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">coverage_model</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+            <span class="o">.</span><span class="n">aggregate</span><span class="p">(</span>
+                <span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">build_coverage_model</span><span class="p">(</span>
+                    <span class="n">x</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">low_coverage_oe</span><span class="p">,</span> <span class="n">x</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">log10_coverage</span><span class="o">=</span><span class="n">log10_coverage</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
+            <span class="o">.</span><span class="n">beta</span>
+        <span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">coverage_model</span><span class="p">,</span> <span class="n">plateau_models</span></div>
+
+
+<div class="viewcode-block" id="build_plateau_models"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.build_plateau_models">[docs]</a><span class="k">def</span> <span class="nf">build_plateau_models</span><span class="p">(</span>
+    <span class="n">mu_snp_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">observed_variants_expr</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int64Expression</span><span class="p">],</span>
+    <span class="n">possible_variants_expr</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int64Expression</span><span class="p">],</span>
+    <span class="n">weighted</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">cpg_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">BooleanExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">model_group_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;linear&quot;</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">DictExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Build plateau models to calibrate mutation rate against proportion observed.</span>
+
+<span class="sd">    Builds each model with the ``agg`` of ``plateau_model_form``. By default that is a</span>
+<span class="sd">    linear regression of ``observed_variants_expr / possible_variants_expr`` on</span>
+<span class="sd">    ``mu_snp_expr``. For a form with a ``fit``, the result is the data each fit needs,</span>
+<span class="sd">    and ``build_models`` fits the models. When either observed or possible</span>
+<span class="sd">    expressions are arrays (e.g., one model per downsampling), a model is built for</span>
+<span class="sd">    each element via ``hl.agg.array_agg``.</span>
+
+<span class="sd">    When ``model_group_expr`` or ``cpg_expr`` is provided, the result is a</span>
+<span class="sd">    ``DictExpression`` keyed by the grouping struct, or by its ``model_group_fields``</span>
+<span class="sd">    of ``plateau_model_form`` when the form sets them. Otherwise the result is the</span>
+<span class="sd">    model directly, or for a form with a ``fit``, the data ``build_models`` fits.</span>
+
+<span class="sd">    :param mu_snp_expr: Mutation rate expression.</span>
+<span class="sd">    :param observed_variants_expr: Observed variant counts (scalar or array).</span>
+<span class="sd">    :param possible_variants_expr: Possible variant counts (scalar or array).</span>
+<span class="sd">    :param weighted: Whether to weight each point by its possible variants</span>
+<span class="sd">        (``possible_variants_expr``). Default is None, which keeps the ``weighted`` of</span>
+<span class="sd">        ``plateau_model_form``.</span>
+<span class="sd">    :param cpg_expr: Boolean expression indicating CpG sites. When provided,</span>
+<span class="sd">        adds a ``cpg`` field to the grouping struct.</span>
+<span class="sd">    :param model_group_expr: Struct expression to group by in the aggregation.</span>
+<span class="sd">    :param plateau_model_form: Form of the plateau models, or its name in</span>
+<span class="sd">        ``PLATEAU_MODEL_FORMS``. Default is &quot;linear&quot;.</span>
+<span class="sd">    :return: Models, optionally grouped by ``model_group_expr`` (and/or</span>
+<span class="sd">        ``cpg_expr``).</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">obs_is_array</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">observed_variants_expr</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">)</span>
+    <span class="n">pos_is_array</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">possible_variants_expr</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">)</span>
+    <span class="n">plateau_model_form</span> <span class="o">=</span> <span class="n">get_plateau_model_form</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="n">weighted</span><span class="o">=</span><span class="n">weighted</span><span class="p">)</span>
+
+    <span class="k">def</span> <span class="nf">_build_model</span><span class="p">(</span>
+        <span class="n">o</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">NumericExpression</span><span class="p">,</span>
+        <span class="n">p</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">NumericExpression</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">        Build the plateau model of observed/possible on mutation rate.</span>
+
+<span class="sd">        :param o: Observed variant count expression.</span>
+<span class="sd">        :param p: Possible variant count expression.</span>
+<span class="sd">        :return: Plateau model, or the data its fit needs.</span>
+<span class="sd">        &quot;&quot;&quot;</span>
+        <span class="k">return</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">agg</span><span class="p">(</span><span class="n">mu_snp_expr</span><span class="p">,</span> <span class="n">o</span><span class="p">,</span> <span class="n">p</span><span class="p">,</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">weighted</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">obs_is_array</span> <span class="ow">and</span> <span class="n">pos_is_array</span><span class="p">:</span>
+        <span class="n">agg_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">array_agg</span><span class="p">(</span>
+            <span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">_build_model</span><span class="p">(</span><span class="o">*</span><span class="n">x</span><span class="p">),</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">zip</span><span class="p">(</span><span class="n">observed_variants_expr</span><span class="p">,</span> <span class="n">possible_variants_expr</span><span class="p">),</span>
+        <span class="p">)</span>
+    <span class="k">elif</span> <span class="n">obs_is_array</span><span class="p">:</span>
+        <span class="n">agg_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">array_agg</span><span class="p">(</span>
+            <span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">_build_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">possible_variants_expr</span><span class="p">),</span> <span class="n">observed_variants_expr</span>
+        <span class="p">)</span>
+    <span class="k">elif</span> <span class="n">pos_is_array</span><span class="p">:</span>
+        <span class="n">agg_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">array_agg</span><span class="p">(</span>
+            <span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">_build_model</span><span class="p">(</span><span class="n">observed_variants_expr</span><span class="p">,</span> <span class="n">x</span><span class="p">),</span> <span class="n">possible_variants_expr</span>
+        <span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">agg_expr</span> <span class="o">=</span> <span class="n">_build_model</span><span class="p">(</span><span class="n">observed_variants_expr</span><span class="p">,</span> <span class="n">possible_variants_expr</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">model_group_expr</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">cpg_expr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">agg_expr</span>
+
+    <span class="n">model_group_expr</span> <span class="o">=</span> <span class="n">model_group_expr</span> <span class="ow">or</span> <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">cpg_expr</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">model_group_expr</span> <span class="o">=</span> <span class="n">model_group_expr</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span><span class="n">cpg</span><span class="o">=</span><span class="n">cpg_expr</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">model_group_fields</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">model_group_expr</span> <span class="o">=</span> <span class="n">model_group_expr</span><span class="o">.</span><span class="n">select</span><span class="p">(</span>
+            <span class="o">*</span><span class="n">plateau_model_form</span><span class="o">.</span><span class="n">model_group_fields</span>
+        <span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">group_by</span><span class="p">(</span><span class="n">model_group_expr</span><span class="p">,</span> <span class="n">agg_expr</span><span class="p">)</span></div>
+
+
+<span class="k">def</span> <span class="nf">_fit_exponential_plateau_model</span><span class="p">(</span>
+    <span class="n">mu</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span>
+    <span class="n">possible_variants</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span>
+    <span class="n">observed_variants</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span>
+    <span class="n">weighted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">starting_points</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span>
+        <span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="o">...</span>
+    <span class="p">]</span> <span class="o">=</span> <span class="n">_EXPONENTIAL_PLATEAU_STARTING_POINTS</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Fit the exponential plateau model to observed and possible variant counts.</span>
+
+<span class="sd">    The model gives the probability that a possible variant of mutation rate ``mu`` is</span>
+<span class="sd">    observed as ``1 - c - c0 * exp(-k * mu)``. It rises with ``mu`` and levels off at</span>
+<span class="sd">    ``1 - c``, below 1, where a straight line would keep rising, and it is</span>
+<span class="sd">    ``1 - c - c0`` at a ``mu`` of 0. If the number of times a variant arose is Poisson</span>
+<span class="sd">    with mean ``k * mu``, the probability that it arose at least once is</span>
+<span class="sd">    ``1 - exp(-k * mu)``.</span>
+
+<span class="sd">    The fit maximizes the binomial log-likelihood of the observed counts. With</span>
+<span class="sd">    ``weighted``, that is the likelihood of all the possible variants, so each point</span>
+<span class="sd">    counts by its number of possible variants; otherwise each point&#39;s log-likelihood</span>
+<span class="sd">    is divided by its possible variants, so every point counts the same. The</span>
+<span class="sd">    parameters are kept to ``0 &lt; c &lt; 1``, ``0 &lt;= c0 &lt;= 1 - c``, and ``k &gt; 0`` by</span>
+<span class="sd">    fitting ``t`` in ``c = expit(t[0])``, ``c0 = (1 - c) * sin(t[1]) ** 2``, and</span>
+<span class="sd">    ``k = exp(t[2])``; the sine reaches ``c0 = 1 - c``, a probability of 0 at a</span>
+<span class="sd">    ``mu`` of 0. Nelder-Mead runs from each starting point on ``mu`` divided by its</span>
+<span class="sd">    mean over possible variants, so the fit doesn&#39;t depend on the units of ``mu``,</span>
+<span class="sd">    and the best fit is kept.</span>
+
+<span class="sd">    With no observed variants, the model is 0 at every ``mu``: ``c = 1``, ``c0 = 0``,</span>
+<span class="sd">    and ``k = 0``, as a line fit to zeros is ``[0, 0]``.</span>
+
+<span class="sd">    :param mu: Mutation rate of each point, e.g. each context, substitution, and</span>
+<span class="sd">        methylation level. A rate of 0 is allowed (the model gives ``1 - c - c0``</span>
+<span class="sd">        there), but when anything is observed, some point with possible variants must</span>
+<span class="sd">        have a positive rate.</span>
+<span class="sd">    :param possible_variants: Number of possible variants of each point.</span>
+<span class="sd">    :param observed_variants: Number of observed variants of each point.</span>
+<span class="sd">    :param weighted: Whether to weight each point by its possible variants. Default is</span>
+<span class="sd">        True.</span>
+<span class="sd">    :param starting_points: Starting points as ``(c, c0 / (1 - c), k * mean_mu)``,</span>
+<span class="sd">        where ``mean_mu`` is the mean of ``mu`` over possible variants. Default is</span>
+<span class="sd">        ``_EXPONENTIAL_PLATEAU_STARTING_POINTS``.</span>
+<span class="sd">    :return: Dictionary with the fitted ``c``, ``c0``, and ``k`` (per unit of ``mu``),</span>
+<span class="sd">        and ``converged``, whether Nelder-Mead stopped before ``maxiter`` or</span>
+<span class="sd">        ``maxfev`` from the best starting point. It doesn&#39;t mean that every start</span>
+<span class="sd">        reached the same fit: on sparse counts a start can stop at a flat model</span>
+<span class="sd">        (``c0`` near 0) and still converge, which is why the best of several starts is</span>
+<span class="sd">        kept.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">mu</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">o</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">x</span> <span class="ow">in</span> <span class="p">(</span><span class="n">mu</span><span class="p">,</span> <span class="n">possible_variants</span><span class="p">,</span> <span class="n">observed_variants</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">mu</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">mu</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">n</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="n">o</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">&quot;mu, possible_variants, and observed_variants must be 1-D arrays of the&quot;</span>
+            <span class="s2">&quot; same length.&quot;</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">np</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">mu</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">mu</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;mu must be finite and not negative.&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">np</span><span class="o">.</span><span class="n">all</span><span class="p">((</span><span class="n">o</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">o</span> <span class="o">&lt;=</span> <span class="n">n</span><span class="p">)):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;observed_variants must be between 0 and possible_variants.&quot;</span><span class="p">)</span>
+
+    <span class="c1"># Points with no possible variants have none observed either, so they add nothing</span>
+    <span class="c1"># to the likelihood or the mean of mu.</span>
+    <span class="k">if</span> <span class="n">o</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">{</span><span class="s2">&quot;c&quot;</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span> <span class="s2">&quot;c0&quot;</span><span class="p">:</span> <span class="mf">0.0</span><span class="p">,</span> <span class="s2">&quot;k&quot;</span><span class="p">:</span> <span class="mf">0.0</span><span class="p">,</span> <span class="s2">&quot;converged&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
+
+    <span class="n">mean_mu</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">average</span><span class="p">(</span><span class="n">mu</span><span class="p">,</span> <span class="n">weights</span><span class="o">=</span><span class="n">n</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">mean_mu</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;mu must be positive at some point with possible variants.&quot;</span><span class="p">)</span>
+    <span class="n">x</span> <span class="o">=</span> <span class="n">mu</span> <span class="o">/</span> <span class="n">mean_mu</span>
+    <span class="c1"># Weighted, each point&#39;s log-likelihood counts in full, which gives the likelihood</span>
+    <span class="c1"># of all the possible variants. Unweighted, it&#39;s divided by the point&#39;s possible</span>
+    <span class="c1"># variants, so every point counts the same.</span>
+    <span class="n">scale</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">n</span><span class="p">)</span> <span class="k">if</span> <span class="n">weighted</span> <span class="k">else</span> <span class="mi">1</span> <span class="o">/</span> <span class="n">np</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">n</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">total</span> <span class="o">=</span> <span class="p">(</span><span class="n">scale</span> <span class="o">*</span> <span class="n">n</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+
+    <span class="k">def</span> <span class="nf">_neg_log_likelihood</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">        Return the mean negative binomial log-likelihood.</span>
+
+<span class="sd">        :param t: Transformed parameters.</span>
+<span class="sd">        :return: Negative log-likelihood divided by the total weight of the points.</span>
+<span class="sd">        &quot;&quot;&quot;</span>
+        <span class="c1"># On degenerate counts a start can push k so far that k * x overflows, and</span>
+        <span class="c1"># with k infinite, k * x is undefined at a mu of 0. Such fits are worse than</span>
+        <span class="c1"># the best one, so leave out numpy&#39;s warnings about them.</span>
+        <span class="k">with</span> <span class="n">np</span><span class="o">.</span><span class="n">errstate</span><span class="p">(</span><span class="n">over</span><span class="o">=</span><span class="s2">&quot;ignore&quot;</span><span class="p">,</span> <span class="n">invalid</span><span class="o">=</span><span class="s2">&quot;ignore&quot;</span><span class="p">):</span>
+            <span class="n">c</span> <span class="o">=</span> <span class="n">expit</span><span class="p">(</span><span class="n">t</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+            <span class="n">c0_share</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">t</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span> <span class="o">**</span> <span class="mi">2</span>
+            <span class="n">k</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">t</span><span class="p">[</span><span class="mi">2</span><span class="p">])</span>
+            <span class="c1"># The probability observed, with expm1 so it stays exact when k * x is</span>
+            <span class="c1"># small, and its complement computed directly.</span>
+            <span class="n">p</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">c</span><span class="p">)</span> <span class="o">*</span> <span class="p">((</span><span class="mi">1</span> <span class="o">-</span> <span class="n">c0_share</span><span class="p">)</span> <span class="o">-</span> <span class="n">c0_share</span> <span class="o">*</span> <span class="n">np</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">k</span> <span class="o">*</span> <span class="n">x</span><span class="p">))</span>
+            <span class="n">q</span> <span class="o">=</span> <span class="n">c</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">c</span><span class="p">)</span> <span class="o">*</span> <span class="n">c0_share</span> <span class="o">*</span> <span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">k</span> <span class="o">*</span> <span class="n">x</span><span class="p">)</span>
+            <span class="n">log_likelihood</span> <span class="o">=</span> <span class="n">xlogy</span><span class="p">(</span><span class="n">o</span><span class="p">,</span> <span class="n">p</span><span class="p">)</span> <span class="o">+</span> <span class="n">xlogy</span><span class="p">(</span><span class="n">n</span> <span class="o">-</span> <span class="n">o</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span>
+            <span class="k">return</span> <span class="o">-</span><span class="p">(</span><span class="n">scale</span> <span class="o">*</span> <span class="n">log_likelihood</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span> <span class="o">/</span> <span class="n">total</span>
+
+    <span class="n">fits</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">c_start</span><span class="p">,</span> <span class="n">c0_share_start</span><span class="p">,</span> <span class="n">k_mean_mu_start</span> <span class="ow">in</span> <span class="n">starting_points</span><span class="p">:</span>
+        <span class="n">t_start</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span>
+            <span class="p">[</span>
+                <span class="n">logit</span><span class="p">(</span><span class="n">c_start</span><span class="p">),</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">arcsin</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">c0_share_start</span><span class="p">)),</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">k_mean_mu_start</span><span class="p">),</span>
+            <span class="p">]</span>
+        <span class="p">)</span>
+        <span class="n">fits</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+            <span class="n">scipy</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">minimize</span><span class="p">(</span>
+                <span class="n">_neg_log_likelihood</span><span class="p">,</span>
+                <span class="n">t_start</span><span class="p">,</span>
+                <span class="n">method</span><span class="o">=</span><span class="s2">&quot;Nelder-Mead&quot;</span><span class="p">,</span>
+                <span class="n">options</span><span class="o">=</span><span class="p">{</span>
+                    <span class="c1"># A simplex 0.5 wide, so a start can move across orders of</span>
+                    <span class="c1"># magnitude of k.</span>
+                    <span class="s2">&quot;initial_simplex&quot;</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">vstack</span><span class="p">([</span><span class="n">t_start</span><span class="p">,</span> <span class="n">t_start</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">np</span><span class="o">.</span><span class="n">eye</span><span class="p">(</span><span class="mi">3</span><span class="p">)]),</span>
+                    <span class="s2">&quot;xatol&quot;</span><span class="p">:</span> <span class="mf">1e-8</span><span class="p">,</span>
+                    <span class="s2">&quot;fatol&quot;</span><span class="p">:</span> <span class="mf">1e-12</span><span class="p">,</span>
+                    <span class="s2">&quot;maxiter&quot;</span><span class="p">:</span> <span class="mi">10000</span><span class="p">,</span>
+                    <span class="s2">&quot;maxfev&quot;</span><span class="p">:</span> <span class="mi">20000</span><span class="p">,</span>
+                <span class="p">},</span>
+            <span class="p">)</span>
+        <span class="p">)</span>
+    <span class="n">best</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">fits</span><span class="p">,</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">fit</span><span class="p">:</span> <span class="n">fit</span><span class="o">.</span><span class="n">fun</span><span class="p">)</span>
+
+    <span class="n">c</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">expit</span><span class="p">(</span><span class="n">best</span><span class="o">.</span><span class="n">x</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
+    <span class="k">return</span> <span class="p">{</span>
+        <span class="s2">&quot;c&quot;</span><span class="p">:</span> <span class="n">c</span><span class="p">,</span>
+        <span class="s2">&quot;c0&quot;</span><span class="p">:</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">c</span><span class="p">)</span> <span class="o">*</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">best</span><span class="o">.</span><span class="n">x</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span> <span class="o">**</span> <span class="mi">2</span><span class="p">),</span>
+        <span class="s2">&quot;k&quot;</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">best</span><span class="o">.</span><span class="n">x</span><span class="p">[</span><span class="mi">2</span><span class="p">])</span> <span class="o">/</span> <span class="n">mean_mu</span><span class="p">),</span>
+        <span class="s2">&quot;converged&quot;</span><span class="p">:</span> <span class="nb">bool</span><span class="p">(</span><span class="n">best</span><span class="o">.</span><span class="n">success</span><span class="p">),</span>
+    <span class="p">}</span>
+
+
+<span class="k">def</span> <span class="nf">_fit_exponential_plateau_points</span><span class="p">(</span>
+    <span class="n">points</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">Struct</span><span class="p">],</span> <span class="n">weighted</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;a model group&quot;</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">Struct</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Fit the exponential plateau model to the points collected for one model.</span>
+
+<span class="sd">    With no points, for example when every point of a frequency entry has a missing</span>
+<span class="sd">    value, the model is missing, as ``hl.agg.linreg`` gives for the lines, and a</span>
+<span class="sd">    warning names it.</span>
+
+<span class="sd">    :param points: Structs of the ``mu``, ``observed``, and ``possible`` variants of</span>
+<span class="sd">        each point, as the exponential form&#39;s ``agg`` collects them.</span>
+<span class="sd">    :param weighted: Whether to weight each point by its possible variants. Default is</span>
+<span class="sd">        True.</span>
+<span class="sd">    :param label: Model group and frequency entry of the model, for the warnings.</span>
+<span class="sd">        Default is &quot;a model group&quot;.</span>
+<span class="sd">    :return: Struct of ``c``, ``c0``, and ``k``, or None when there are no points.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">points</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+            <span class="s2">&quot;The exponential plateau model of </span><span class="si">%s</span><span class="s2"> has no points to fit, so it is&quot;</span>
+            <span class="s2">&quot; missing.&quot;</span><span class="p">,</span>
+            <span class="n">label</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+
+    <span class="n">fit</span> <span class="o">=</span> <span class="n">_fit_exponential_plateau_model</span><span class="p">(</span>
+        <span class="p">[</span><span class="n">point</span><span class="o">.</span><span class="n">mu</span> <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">points</span><span class="p">],</span>
+        <span class="p">[</span><span class="n">point</span><span class="o">.</span><span class="n">possible</span> <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">points</span><span class="p">],</span>
+        <span class="p">[</span><span class="n">point</span><span class="o">.</span><span class="n">observed</span> <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">points</span><span class="p">],</span>
+        <span class="n">weighted</span><span class="o">=</span><span class="n">weighted</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">fit</span><span class="p">[</span><span class="s2">&quot;converged&quot;</span><span class="p">]:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+            <span class="s2">&quot;The exponential plateau model of </span><span class="si">%s</span><span class="s2"> didn&#39;t converge; the fit with the&quot;</span>
+            <span class="s2">&quot; highest likelihood is kept.&quot;</span><span class="p">,</span>
+            <span class="n">label</span><span class="p">,</span>
+        <span class="p">)</span>
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">Struct</span><span class="p">(</span><span class="n">c</span><span class="o">=</span><span class="n">fit</span><span class="p">[</span><span class="s2">&quot;c&quot;</span><span class="p">],</span> <span class="n">c0</span><span class="o">=</span><span class="n">fit</span><span class="p">[</span><span class="s2">&quot;c0&quot;</span><span class="p">],</span> <span class="n">k</span><span class="o">=</span><span class="n">fit</span><span class="p">[</span><span class="s2">&quot;k&quot;</span><span class="p">])</span>
+
+
+<span class="n">PLATEAU_MODEL_FORMS</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">&quot;linear&quot;</span><span class="p">:</span> <span class="n">PlateauModelForm</span><span class="p">(</span>
+        <span class="n">model_type</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">tfloat64</span><span class="p">),</span>
+        <span class="n">agg</span><span class="o">=</span><span class="k">lambda</span> <span class="n">mu</span><span class="p">,</span> <span class="n">observed</span><span class="p">,</span> <span class="n">possible</span><span class="p">,</span> <span class="n">weighted</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">linreg</span><span class="p">(</span>
+            <span class="n">observed</span> <span class="o">/</span> <span class="n">possible</span><span class="p">,</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="n">mu</span><span class="p">],</span> <span class="n">weight</span><span class="o">=</span><span class="n">possible</span> <span class="k">if</span> <span class="n">weighted</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span><span class="o">.</span><span class="n">beta</span><span class="p">,</span>
+        <span class="n">apply</span><span class="o">=</span><span class="k">lambda</span> <span class="n">model</span><span class="p">,</span> <span class="n">mu</span><span class="p">:</span> <span class="n">model</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">+</span> <span class="n">model</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">mu</span><span class="p">,</span>
+    <span class="p">),</span>
+    <span class="s2">&quot;exponential&quot;</span><span class="p">:</span> <span class="n">PlateauModelForm</span><span class="p">(</span>
+        <span class="n">model_type</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">tstruct</span><span class="p">(</span><span class="n">c</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">tfloat64</span><span class="p">,</span> <span class="n">c0</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">tfloat64</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">hl</span><span class="o">.</span><span class="n">tfloat64</span><span class="p">),</span>
+        <span class="c1"># Skip points with a missing value, as hl.agg.linreg does for the lines.</span>
+        <span class="n">agg</span><span class="o">=</span><span class="k">lambda</span> <span class="n">mu</span><span class="p">,</span> <span class="n">observed</span><span class="p">,</span> <span class="n">possible</span><span class="p">,</span> <span class="n">weighted</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">filter</span><span class="p">(</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">mu</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">hl</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">observed</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">hl</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">possible</span><span class="p">),</span>
+            <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">collect</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span><span class="n">mu</span><span class="o">=</span><span class="n">mu</span><span class="p">,</span> <span class="n">observed</span><span class="o">=</span><span class="n">observed</span><span class="p">,</span> <span class="n">possible</span><span class="o">=</span><span class="n">possible</span><span class="p">)),</span>
+        <span class="p">),</span>
+        <span class="n">apply</span><span class="o">=</span><span class="k">lambda</span> <span class="n">model</span><span class="p">,</span> <span class="n">mu</span><span class="p">:</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">model</span><span class="o">.</span><span class="n">c</span> <span class="o">-</span> <span class="n">model</span><span class="o">.</span><span class="n">c0</span> <span class="o">*</span> <span class="n">hl</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">model</span><span class="o">.</span><span class="n">k</span> <span class="o">*</span> <span class="n">mu</span><span class="p">),</span>
+        <span class="n">fit</span><span class="o">=</span><span class="n">_fit_exponential_plateau_points</span><span class="p">,</span>
+        <span class="n">weighted</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="p">),</span>
+<span class="p">}</span>
+<span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">Plateau model forms by name.</span>
+
+<span class="sd">- &quot;linear&quot;: ``[intercept, slope]`` of a linear regression of the proportion observed</span>
+<span class="sd">  on the mutation rate, unweighted.</span>
+<span class="sd">- &quot;exponential&quot;: struct of ``c``, ``c0``, and ``k`` of ``1 - c - c0 * exp(-k * mu)``,</span>
+<span class="sd">  fit by binomial maximum likelihood (see ``_fit_exponential_plateau_model``). It</span>
+<span class="sd">  levels off at ``1 - c`` at high mutation rates, where a line keeps rising. It is</span>
+<span class="sd">  weighted: the likelihood of all the possible variants, so each point counts by its</span>
+<span class="sd">  possible variants.</span>
+
+<span class="sd">``get_plateau_model_form`` gives a form with its weighting or grouping changed.</span>
+
+<span class="sd">Models applied without their form, such as saved models, are matched to a form here by</span>
+<span class="sd">their type, so each form&#39;s model type, and an array of it, must differ from every</span>
+<span class="sd">other form&#39;s.</span>
+
+<span class="sd">:meta hide-value:</span>
+<span class="sd">&quot;&quot;&quot;</span>
+
+
+<span class="k">def</span> <span class="nf">_get_plateau_model_form</span><span class="p">(</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">model_type</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">HailType</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PlateauModelForm</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Return a plateau model form given as a form, by name, or by its models&#39; type.</span>
+
+<span class="sd">    :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.</span>
+<span class="sd">        Default is None, which finds the form in ``PLATEAU_MODEL_FORMS`` by</span>
+<span class="sd">        ``model_type``.</span>
+<span class="sd">    :param model_type: Type of a model, or of an array of models. Default is None.</span>
+<span class="sd">    :return: Plateau model form.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">plateau_model_form</span>
+    <span class="k">if</span> <span class="n">plateau_model_form</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">plateau_model_form</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">PLATEAU_MODEL_FORMS</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">&quot;Unknown plateau model form </span><span class="si">{</span><span class="n">plateau_model_form</span><span class="si">!r}</span><span class="s2">, expected one of&quot;</span>
+                <span class="sa">f</span><span class="s2">&quot; </span><span class="si">{</span><span class="nb">list</span><span class="p">(</span><span class="n">PLATEAU_MODEL_FORMS</span><span class="p">)</span><span class="si">}</span><span class="s2">.&quot;</span>
+            <span class="p">)</span>
+        <span class="k">return</span> <span class="n">PLATEAU_MODEL_FORMS</span><span class="p">[</span><span class="n">plateau_model_form</span><span class="p">]</span>
+
+    <span class="n">forms</span> <span class="o">=</span> <span class="p">[</span>
+        <span class="n">form</span>
+        <span class="k">for</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">PLATEAU_MODEL_FORMS</span><span class="o">.</span><span class="n">values</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">model_type</span> <span class="ow">in</span> <span class="p">(</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="p">))</span>
+    <span class="p">]</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">forms</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">&quot;Can&#39;t tell the plateau model form of models of type </span><span class="si">{</span><span class="n">model_type</span><span class="si">}</span><span class="s2">; pass&quot;</span>
+            <span class="s2">&quot; plateau_model_form.&quot;</span>
+        <span class="p">)</span>
+    <span class="k">return</span> <span class="n">forms</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+
+
+<div class="viewcode-block" id="get_plateau_model_form"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.get_plateau_model_form">[docs]</a><span class="k">def</span> <span class="nf">get_plateau_model_form</span><span class="p">(</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PlateauModelForm</span><span class="p">],</span>
+    <span class="n">weighted</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">model_group_fields</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PlateauModelForm</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Return a plateau model form, optionally with its weighting or grouping changed.</span>
+
+<span class="sd">    For example, ``get_plateau_model_form(&quot;linear&quot;, weighted=True)`` gives lines</span>
+<span class="sd">    weighted by their possible variants, and</span>
+<span class="sd">    ``get_plateau_model_form(&quot;exponential&quot;, model_group_fields=(&quot;genomic_region&quot;,))``</span>
+<span class="sd">    gives one exponential model per genomic region, whatever other fields the model</span>
+<span class="sd">    group has. Forms with different weighting or grouping can be built in the same</span>
+<span class="sd">    pass by ``build_models``.</span>
+
+<span class="sd">    :param plateau_model_form: Form, or name of a form in ``PLATEAU_MODEL_FORMS``.</span>
+<span class="sd">    :param weighted: Whether to weight each point of the plateau models by its</span>
+<span class="sd">        possible variants. Default is None, which keeps the form&#39;s ``weighted``.</span>
+<span class="sd">    :param model_group_fields: Field, or fields, of the model group to fit one model</span>
+<span class="sd">        per. Default is None, which keeps the form&#39;s ``model_group_fields``. To fit one</span>
+<span class="sd">        model per full model group again, pass all of the model group&#39;s fields, in</span>
+<span class="sd">        its order.</span>
+<span class="sd">    :return: Plateau model form. The forms in ``PLATEAU_MODEL_FORMS`` aren&#39;t changed.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="n">plateau_model_form</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;plateau_model_form is required.&quot;</span><span class="p">)</span>
+    <span class="n">form</span> <span class="o">=</span> <span class="n">_get_plateau_model_form</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">weighted</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">form</span> <span class="o">=</span> <span class="n">form</span><span class="o">.</span><span class="n">_replace</span><span class="p">(</span><span class="n">weighted</span><span class="o">=</span><span class="n">weighted</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">model_group_fields</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># A single field name, not the characters of its name.</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model_group_fields</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+            <span class="n">model_group_fields</span> <span class="o">=</span> <span class="p">(</span><span class="n">model_group_fields</span><span class="p">,)</span>
+        <span class="n">form</span> <span class="o">=</span> <span class="n">form</span><span class="o">.</span><span class="n">_replace</span><span class="p">(</span><span class="n">model_group_fields</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="n">model_group_fields</span><span class="p">))</span>
+    <span class="k">return</span> <span class="n">form</span></div>
+
+
+<span class="k">def</span> <span class="nf">_fit_plateau_models</span><span class="p">(</span>
+    <span class="n">data</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">Struct</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
+    <span class="n">key_type</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">HailType</span><span class="p">,</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">PlateauModelForm</span><span class="p">,</span>
+    <span class="n">counts_are_arrays</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+    <span class="n">form_name</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">DictExpression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Fit each model group&#39;s plateau model, or one per frequency entry, on the driver.</span>
+
+<span class="sd">    :param data: What the form&#39;s ``agg`` collected for each model group, or a list of</span>
+<span class="sd">        it, one per frequency entry, when ``counts_are_arrays``.</span>
+<span class="sd">    :param key_type: Type of the model groups.</span>
+<span class="sd">    :param plateau_model_form: Form of the plateau models. Its ``weighted`` is passed</span>
+<span class="sd">        to its ``fit``.</span>
+<span class="sd">    :param counts_are_arrays: Whether there is a model per frequency entry.</span>
+<span class="sd">    :param form_name: Name of the form, to start the label its fit&#39;s messages get</span>
+<span class="sd">        with when several forms are built. Default is None.</span>
+<span class="sd">    :return: DictExpression of the models by model group.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">fit</span> <span class="o">=</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">fit</span>
+    <span class="n">weighted</span> <span class="o">=</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">weighted</span>
+    <span class="n">prefix</span> <span class="o">=</span> <span class="s2">&quot;&quot;</span> <span class="k">if</span> <span class="n">form_name</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="sa">f</span><span class="s2">&quot;form </span><span class="si">{</span><span class="n">form_name</span><span class="si">!r}</span><span class="s2">, &quot;</span>
+    <span class="n">models</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="n">group</span><span class="p">:</span> <span class="p">(</span>
+            <span class="p">[</span>
+                <span class="n">fit</span><span class="p">(</span><span class="n">entry_data</span><span class="p">,</span> <span class="n">weighted</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">prefix</span><span class="si">}{</span><span class="n">group</span><span class="si">}</span><span class="s2">, frequency entry </span><span class="si">{</span><span class="n">entry</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">entry</span><span class="p">,</span> <span class="n">entry_data</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">group_data</span><span class="p">)</span>
+            <span class="p">]</span>
+            <span class="k">if</span> <span class="n">counts_are_arrays</span>
+            <span class="k">else</span> <span class="n">fit</span><span class="p">(</span><span class="n">group_data</span><span class="p">,</span> <span class="n">weighted</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">prefix</span><span class="si">}{</span><span class="n">group</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="k">for</span> <span class="n">group</span><span class="p">,</span> <span class="n">group_data</span> <span class="ow">in</span> <span class="n">data</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+    <span class="p">}</span>
+    <span class="n">model_type</span> <span class="o">=</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">model_type</span>
+    <span class="k">if</span> <span class="n">counts_are_arrays</span><span class="p">:</span>
+        <span class="n">model_type</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">model_type</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">literal</span><span class="p">(</span><span class="n">models</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tdict</span><span class="p">(</span><span class="n">key_type</span><span class="p">,</span> <span class="n">model_type</span><span class="p">))</span>
+
+
+<div class="viewcode-block" id="build_coverage_model"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.build_coverage_model">[docs]</a><span class="k">def</span> <span class="nf">build_coverage_model</span><span class="p">(</span>
+    <span class="n">low_coverage_oe_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">coverage_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">log10_coverage</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Build coverage model.</span>
+
+<span class="sd">    This function uses linear regression to build a model of coverage to correct</span>
+<span class="sd">    proportion of expected variation at low coverage sites.</span>
+
+<span class="sd">    The x and y of the coverage model:</span>
+
+<span class="sd">        - x: `coverage_expr`</span>
+<span class="sd">        - y: `low_coverage_oe_expr`</span>
+
+<span class="sd">    :param low_coverage_oe_expr: The Float64Expression of observed:expected ratio</span>
+<span class="sd">        for a given coverage level.</span>
+<span class="sd">    :param coverage_expr: The Float64Expression of the coverage expression.</span>
+<span class="sd">    :param log10_coverage: Whether to convert coverage sites by log10 when building the</span>
+<span class="sd">        coverage model. Default is False.</span>
+<span class="sd">    :return: StructExpression with intercept and slope of the model.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="n">log10_coverage</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
+            <span class="s2">&quot;Converting coverage sites by log10 when building the coverage model.&quot;</span>
+        <span class="p">)</span>
+        <span class="n">coverage_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">log10</span><span class="p">(</span><span class="n">coverage_expr</span><span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">agg</span><span class="o">.</span><span class="n">linreg</span><span class="p">(</span><span class="n">low_coverage_oe_expr</span><span class="p">,</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="n">coverage_expr</span><span class="p">])</span></div>
+
+
+<div class="viewcode-block" id="apply_plateau_models"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.apply_plateau_models">[docs]</a><span class="k">def</span> <span class="nf">apply_plateau_models</span><span class="p">(</span>
+    <span class="n">mu_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">plateau_models_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">,</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PlateauModelForms</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Compute the predicted probability observed.</span>
+
+<span class="sd">    The predicted probability observed is computed as the mutation rate adjusted by the</span>
+<span class="sd">    plateau model, with the ``apply`` of the model&#39;s ``PlateauModelForm``.</span>
+
+<span class="sd">    :param mu_expr: Mutation rate expression.</span>
+<span class="sd">    :param plateau_models_expr: A single plateau model, such as ``[intercept, slope]``</span>
+<span class="sd">        for a linear model (of any numeric type), or an array of plateau models.</span>
+<span class="sd">        Models of several forms are a struct of each form&#39;s models by name.</span>
+<span class="sd">    :param plateau_model_form: Form of the models, or its name in</span>
+<span class="sd">        ``PLATEAU_MODEL_FORMS``, or several forms (see ``PlateauModelForms``). Default</span>
+<span class="sd">        is None, which finds the form in ``PLATEAU_MODEL_FORMS`` by the type of</span>
+<span class="sd">        ``plateau_models_expr``, or by its field names for several forms.</span>
+<span class="sd">    :return: Float64Expression of the predicted probability observed, or an</span>
+<span class="sd">        ArrayExpression of them when ``plateau_models_expr`` is an array of models.</span>
+<span class="sd">        For several forms, a StructExpression of them by name.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">model_type</span> <span class="o">=</span> <span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">dtype</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">plateau_model_form</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model_type</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tstruct</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">model_type</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span>
+        <span class="ow">and</span> <span class="nb">all</span><span class="p">(</span><span class="n">name</span> <span class="ow">in</span> <span class="n">PLATEAU_MODEL_FORMS</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">model_type</span><span class="p">)</span>
+    <span class="p">):</span>
+        <span class="n">plateau_model_form</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">model_type</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">plateau_model_form</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">&quot;plateau_model_form must have at least one form.&quot;</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+            <span class="n">plateau_model_form</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">name</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">plateau_model_form</span><span class="p">}</span>
+        <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+            <span class="o">**</span><span class="p">{</span>
+                <span class="n">name</span><span class="p">:</span> <span class="n">apply_plateau_models</span><span class="p">(</span><span class="n">mu_expr</span><span class="p">,</span> <span class="n">plateau_models_expr</span><span class="p">[</span><span class="n">name</span><span class="p">],</span> <span class="n">form</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">form</span> <span class="ow">in</span> <span class="n">plateau_model_form</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+            <span class="p">}</span>
+        <span class="p">)</span>
+
+    <span class="n">form</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="kc">None</span>
+        <span class="k">if</span> <span class="n">plateau_model_form</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="n">_get_plateau_model_form</span><span class="p">(</span><span class="n">plateau_model_form</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="c1"># Apply lines of integers or float32, such as hl.array([0, 1]), as lines of float64,</span>
+    <span class="c1"># as before the plateau model forms, unless the form passed has a model type of its</span>
+    <span class="c1"># own.</span>
+    <span class="k">if</span> <span class="n">form</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">form</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">tfloat64</span><span class="p">):</span>
+        <span class="n">other_numeric_types</span> <span class="o">=</span> <span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">tint32</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tint64</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tfloat32</span><span class="p">)</span>
+        <span class="n">element_type</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">model_type</span><span class="o">.</span><span class="n">element_type</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model_type</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">element_type</span> <span class="ow">in</span> <span class="n">other_numeric_types</span><span class="p">:</span>
+            <span class="n">plateau_models_expr</span> <span class="o">=</span> <span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">element_type</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">element_type</span><span class="o">.</span><span class="n">element_type</span> <span class="ow">in</span> <span class="n">other_numeric_types</span>
+        <span class="p">):</span>
+            <span class="n">plateau_models_expr</span> <span class="o">=</span> <span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="n">x</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
+        <span class="n">model_type</span> <span class="o">=</span> <span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">dtype</span>
+
+    <span class="k">if</span> <span class="n">form</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">form</span> <span class="o">=</span> <span class="n">_get_plateau_model_form</span><span class="p">(</span><span class="n">model_type</span><span class="o">=</span><span class="n">model_type</span><span class="p">)</span>
+    <span class="c1"># Hail structs accept model[0] and model[1], so a model of another form could</span>
+    <span class="c1"># otherwise be applied without an error.</span>
+    <span class="k">if</span> <span class="n">model_type</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="p">)):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">&quot;The plateau models are of type </span><span class="si">{</span><span class="n">model_type</span><span class="si">}</span><span class="s2">, but the models of the given&quot;</span>
+            <span class="sa">f</span><span class="s2">&quot; plateau model form are of type </span><span class="si">{</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="si">}</span><span class="s2">.&quot;</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">model_type</span> <span class="o">==</span> <span class="n">hl</span><span class="o">.</span><span class="n">tarray</span><span class="p">(</span><span class="n">form</span><span class="o">.</span><span class="n">model_type</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="k">lambda</span> <span class="n">model</span><span class="p">:</span> <span class="n">form</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">mu_expr</span><span class="p">))</span>
+
+    <span class="k">return</span> <span class="n">form</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">plateau_models_expr</span><span class="p">,</span> <span class="n">mu_expr</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="get_plateau_models_for_group"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.get_plateau_models_for_group">[docs]</a><span class="k">def</span> <span class="nf">get_plateau_models_for_group</span><span class="p">(</span>
+    <span class="n">plateau_models_expr</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">DictExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">],</span>
+    <span class="n">model_group_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Look up a model group&#39;s plateau models, for ``apply_models``.</span>
+
+<span class="sd">    Each form&#39;s models are keyed by the fields of the model group they were fit per</span>
+<span class="sd">    (all of them, or the form&#39;s ``model_group_fields``), so those fields of</span>
+<span class="sd">    ``model_group_expr`` are selected before the lookup. A model group with no models</span>
+<span class="sd">    raises an error rather than giving missing expected counts. A missing model group</span>
+<span class="sd">    gives missing models, so its row gets missing expected counts, as the note in</span>
+<span class="sd">    ``apply_models`` says.</span>
+
+<span class="sd">    :param plateau_models_expr: Plateau models as ``build_models`` returns them: a</span>
+<span class="sd">        DictExpression by model group, or a struct of them by form name.</span>
+<span class="sd">    :param model_group_expr: Model group, with every field the models are keyed by.</span>
+<span class="sd">    :return: The model group&#39;s models, or a struct of each form&#39;s by name.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">plateau_models_expr</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+            <span class="o">**</span><span class="p">{</span>
+                <span class="n">name</span><span class="p">:</span> <span class="n">get_plateau_models_for_group</span><span class="p">(</span>
+                    <span class="n">plateau_models_expr</span><span class="p">[</span><span class="n">name</span><span class="p">],</span> <span class="n">model_group_expr</span>
+                <span class="p">)</span>
+                <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">plateau_models_expr</span>
+            <span class="p">}</span>
+        <span class="p">)</span>
+
+    <span class="n">key_fields</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">key_type</span><span class="p">)</span>
+    <span class="n">missing_fields</span> <span class="o">=</span> <span class="p">[</span><span class="n">f</span> <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">key_fields</span> <span class="k">if</span> <span class="n">f</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">model_group_expr</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">missing_fields</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">&quot;The plateau models are keyed by </span><span class="si">{</span><span class="n">key_fields</span><span class="si">}</span><span class="s2">, but the model group has no&quot;</span>
+            <span class="sa">f</span><span class="s2">&quot; </span><span class="si">{</span><span class="n">missing_fields</span><span class="si">}</span><span class="s2">.&quot;</span>
+        <span class="p">)</span>
+    <span class="n">key</span> <span class="o">=</span> <span class="n">model_group_expr</span><span class="o">.</span><span class="n">select</span><span class="p">(</span><span class="o">*</span><span class="n">key_fields</span><span class="p">)</span>
+    <span class="c1"># Hail&#39;s contains is False for a missing key, so without the check a row with no</span>
+    <span class="c1"># model group would raise rather than get missing models.</span>
+    <span class="k">return</span> <span class="n">hl</span><span class="o">.</span><span class="n">or_missing</span><span class="p">(</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">key</span><span class="p">),</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">case</span><span class="p">()</span>
+        <span class="o">.</span><span class="n">when</span><span class="p">(</span><span class="n">plateau_models_expr</span><span class="o">.</span><span class="n">contains</span><span class="p">(</span><span class="n">key</span><span class="p">),</span> <span class="n">plateau_models_expr</span><span class="p">[</span><span class="n">key</span><span class="p">])</span>
+        <span class="o">.</span><span class="n">or_error</span><span class="p">(</span><span class="n">hl</span><span class="o">.</span><span class="n">format</span><span class="p">(</span><span class="s2">&quot;No plateau model for model group </span><span class="si">%s</span><span class="s2">&quot;</span><span class="p">,</span> <span class="n">key</span><span class="p">)),</span>
+    <span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="coverage_correction_expr"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.coverage_correction_expr">[docs]</a><span class="k">def</span> <span class="nf">coverage_correction_expr</span><span class="p">(</span>
+    <span class="n">coverage_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">coverage_model</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayNumericExpression</span><span class="p">],</span>
+    <span class="n">low_coverage_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">BooleanExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">coverage_cutoff</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">log10_coverage</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">max_coverage_correction</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Compute the coverage correction expression.</span>
+
+<span class="sd">    .. note::</span>
+
+<span class="sd">        One and only one of `low_coverage_expr` or `coverage_cutoff` must be specified.</span>
+
+<span class="sd">    The coverage correction expression is computed as follows:</span>
+
+<span class="sd">        - If the coverage is 0, the coverage correction is 0.</span>
+<span class="sd">        - If the low coverage expression (`low_coverage_expr`) is True, or the</span>
+<span class="sd">          coverage (`coverage_expr`) is below the coverage cutoff (`coverage_cutoff`),</span>
+<span class="sd">          the coverage model is applied to the coverage, and capped at</span>
+<span class="sd">          `max_coverage_correction` if it is set.</span>
+<span class="sd">        - Otherwise, the coverage correction is 1.</span>
+
+<span class="sd">    :param coverage_expr: Float64Expression of the coverage.</span>
+<span class="sd">    :param coverage_model: Coverage model as ``[intercept, slope]``, either a tuple of</span>
+<span class="sd">        floats or an ArrayNumericExpression (as returned by ``build_models``).</span>
+<span class="sd">    :param low_coverage_expr: Optional BooleanExpression indicating whether the site is</span>
+<span class="sd">        a low coverage site, and the coverage model should be applied. Default is None.</span>
+<span class="sd">    :param coverage_cutoff: Optional coverage cutoff. If specified, the coverage model</span>
+<span class="sd">        is applied to sites with coverage below this cutoff. Default is None.</span>
+<span class="sd">    :param log10_coverage: Whether to convert coverage sites by log10 when applying the</span>
+<span class="sd">        coverage model. Default is False.</span>
+<span class="sd">    :param max_coverage_correction: Optional upper bound on the correction the</span>
+<span class="sd">        coverage model gives. For example, 1 keeps a low coverage site from getting</span>
+<span class="sd">        more expected variants than a high coverage site, which a linear model can</span>
+<span class="sd">        give just below the cutoff. Default is None (no bound).</span>
+<span class="sd">    :return: Float64Expression of the coverage correction.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="n">low_coverage_expr</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">coverage_cutoff</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">&quot;Either &#39;low_coverage_expr&#39; or &#39;coverage_cutoff&#39; must be specified!&quot;</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">low_coverage_expr</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">coverage_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">&quot;Only one of &#39;low_coverage_expr&#39; or &#39;coverage_cutoff&#39; can be specified!&quot;</span>
+        <span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">coverage_cutoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">low_coverage_expr</span> <span class="o">=</span> <span class="n">coverage_expr</span> <span class="o">&lt;</span> <span class="n">coverage_cutoff</span>
+
+    <span class="k">if</span> <span class="n">log10_coverage</span><span class="p">:</span>
+        <span class="n">cov_corr_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">log10</span><span class="p">(</span><span class="n">coverage_expr</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">cov_corr_expr</span> <span class="o">=</span> <span class="n">coverage_expr</span>
+
+    <span class="n">model_corr_expr</span> <span class="o">=</span> <span class="n">coverage_model</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">cov_corr_expr</span> <span class="o">+</span> <span class="n">coverage_model</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">max_coverage_correction</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># hl.min drops missing values by default, which would turn a missing model</span>
+        <span class="c1"># correction into the cap.</span>
+        <span class="n">model_corr_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">min</span><span class="p">(</span>
+            <span class="n">model_corr_expr</span><span class="p">,</span> <span class="n">max_coverage_correction</span><span class="p">,</span> <span class="n">filter_missing</span><span class="o">=</span><span class="kc">False</span>
+        <span class="p">)</span>
+
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">hl</span><span class="o">.</span><span class="n">case</span><span class="p">()</span>
+        <span class="o">.</span><span class="n">when</span><span class="p">(</span><span class="n">coverage_expr</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+        <span class="o">.</span><span class="n">when</span><span class="p">(</span><span class="n">low_coverage_expr</span><span class="p">,</span> <span class="n">model_corr_expr</span><span class="p">)</span>
+        <span class="o">.</span><span class="n">default</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="p">)</span></div>
+
+
+<span class="k">def</span> <span class="nf">_multiply</span><span class="p">(</span>
+    <span class="n">expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">,</span> <span class="n">factor</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">NumericExpression</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Expression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Multiply a number, an array of them, or a struct of those by name, by ``factor``.</span>
+
+<span class="sd">    :param expr: Expression to multiply.</span>
+<span class="sd">    :param factor: Factor to multiply by.</span>
+<span class="sd">    :return: Expression of the same type as ``expr``.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">expr</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">expr</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span><span class="o">**</span><span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">_multiply</span><span class="p">(</span><span class="n">expr</span><span class="p">[</span><span class="n">name</span><span class="p">],</span> <span class="n">factor</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">expr</span><span class="p">})</span>
+    <span class="k">return</span> <span class="n">expr</span> <span class="o">*</span> <span class="n">factor</span>
+
+
+<div class="viewcode-block" id="apply_models"><a class="viewcode-back" href="../../../../api_reference/utils/constraint/models.html#gnomad.utils.constraint.models.apply_models">[docs]</a><span class="k">def</span> <span class="nf">apply_models</span><span class="p">(</span>
+    <span class="n">mu_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Float64Expression</span><span class="p">,</span>
+    <span class="n">plateau_models_expr</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayExpression</span><span class="p">,</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">],</span>
+    <span class="n">possible_variants_expr</span><span class="p">:</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int64Expression</span><span class="p">,</span>
+    <span class="n">coverage_model</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span>
+        <span class="n">Union</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">ArrayNumericExpression</span><span class="p">]</span>
+    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">coverage_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">Int32Expression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">cpg_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">BooleanExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">model_group_expr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">high_cov_definition</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">COVERAGE_CUTOFF</span><span class="p">,</span>
+    <span class="n">log10_coverage</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">max_coverage_correction</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">plateau_model_form</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PlateauModelForms</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">hl</span><span class="o">.</span><span class="n">expr</span><span class="o">.</span><span class="n">StructExpression</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Apply calibration models to compute expected variant counts.</span>
+
+<span class="sd">    Applies plateau and (optionally) coverage models to produce a struct with</span>
+<span class="sd">    ``mu``, ``predicted_proportion_observed``, ``expected_variants``, and</span>
+<span class="sd">    (when a coverage model is provided) ``coverage_correction``.</span>
+
+<span class="sd">    .. note::</span>
+
+<span class="sd">        When a coverage model is applied, a row whose ``model_group_expr`` is</span>
+<span class="sd">        missing gets missing ``mu``, ``expected_variants``, and</span>
+<span class="sd">        ``coverage_correction`` (unless its coverage is 0, which always gives a</span>
+<span class="sd">        correction of 0). ``calibration_model_group_expr`` is missing for sites in</span>
+<span class="sd">        neither model, such as sites above ``upper_cov_cutoff`` or at or below</span>
+<span class="sd">        ``low_cov_cutoff``. ``hl.agg.sum`` skips missing values, so filter these rows</span>
+<span class="sd">        out before applying the models if they should not silently drop out of</span>
+<span class="sd">        aggregated expected counts.</span>
+
+<span class="sd">    :param mu_expr: Mutation rate expression.</span>
+<span class="sd">    :param plateau_models_expr: Single plateau model (such as [intercept, slope] for</span>
+<span class="sd">        a linear model) or an array of plateau models, one model group&#39;s models from</span>
+<span class="sd">        ``build_models`` (see :func:`get_plateau_models_for_group`). Models of several</span>
+<span class="sd">        forms are a struct of each form&#39;s models by name (see</span>
+<span class="sd">        :func:`apply_plateau_models`).</span>
+<span class="sd">    :param possible_variants_expr: Possible variant counts to multiply the</span>
+<span class="sd">        predicted proportion observed by.</span>
+<span class="sd">    :param coverage_model: Coverage model as ``[intercept, slope]``, either a tuple of</span>
+<span class="sd">        floats or an ArrayNumericExpression (as returned by ``build_models``).</span>
+<span class="sd">        Default is None.</span>
+<span class="sd">    :param coverage_expr: Int32Expression of the coverage. Required when</span>
+<span class="sd">        ``coverage_model`` is provided or ``model_group_expr`` is None.</span>
+<span class="sd">    :param cpg_expr: BooleanExpression indicating CpG sites. Required when</span>
+<span class="sd">        ``model_group_expr`` is None.</span>
+<span class="sd">    :param model_group_expr: Expression with ``high_or_low_coverage``</span>
+<span class="sd">        annotation to group variants into high or low coverage models. If not</span>
+<span class="sd">        provided, ``calibration_model_group_expr`` is used. Default is None.</span>
+<span class="sd">    :param high_cov_definition: Coverage threshold for high/low classification.</span>
+<span class="sd">        Default is ``COVERAGE_CUTOFF``.</span>
+<span class="sd">    :param log10_coverage: Whether to log10-transform coverage when applying</span>
+<span class="sd">        the coverage model. Default is True.</span>
+<span class="sd">    :param max_coverage_correction: Optional upper bound on the coverage</span>
+<span class="sd">        correction, passed to :func:`coverage_correction_expr`. Default is None (no</span>
+<span class="sd">        bound).</span>
+<span class="sd">    :param plateau_model_form: Form of the plateau models, passed to</span>
+<span class="sd">        :func:`apply_plateau_models`. With several forms,</span>
+<span class="sd">        &quot;predicted_proportion_observed&quot; and &quot;expected_variants&quot; are structs by form</span>
+<span class="sd">        name. Default is None.</span>
+<span class="sd">    :return: StructExpression with &quot;mu&quot;, &quot;predicted_proportion_observed&quot;,</span>
+<span class="sd">        &quot;expected_variants&quot;, and optionally &quot;coverage_correction&quot;.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="n">coverage_model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">coverage_expr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">&quot;If &#39;coverage_model&#39; is specified, &#39;coverage_expr&#39; must also be specified!&quot;</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">model_group_expr</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">coverage_expr</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">cpg_expr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">&quot;If &#39;model_group_expr&#39; is not specified, &#39;coverage_expr&#39; and &#39;cpg_expr&#39; must&quot;</span>
+            <span class="s2">&quot; be specified!&quot;</span>
+        <span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">model_group_expr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># Get the annotations relevant for applying the calibration models.</span>
+        <span class="n">model_group_expr</span> <span class="o">=</span> <span class="n">calibration_model_group_expr</span><span class="p">(</span>
+            <span class="n">coverage_expr</span><span class="p">,</span>
+            <span class="n">cpg_expr</span><span class="p">,</span>
+            <span class="n">high_cov_cutoff</span><span class="o">=</span><span class="n">high_cov_definition</span><span class="p">,</span>
+            <span class="n">skip_coverage_model</span><span class="o">=</span><span class="n">coverage_model</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="p">)</span>
+
+    <span class="c1"># Apply plateau models.</span>
+    <span class="n">ppo_expr</span> <span class="o">=</span> <span class="n">apply_plateau_models</span><span class="p">(</span><span class="n">mu_expr</span><span class="p">,</span> <span class="n">plateau_models_expr</span><span class="p">,</span> <span class="n">plateau_model_form</span><span class="p">)</span>
+    <span class="n">apply_expr</span> <span class="o">=</span> <span class="n">hl</span><span class="o">.</span><span class="n">struct</span><span class="p">(</span>
+        <span class="n">mu</span><span class="o">=</span><span class="n">mu_expr</span> <span class="o">*</span> <span class="n">possible_variants_expr</span><span class="p">,</span>
+        <span class="n">predicted_proportion_observed</span><span class="o">=</span><span class="n">ppo_expr</span><span class="p">,</span>
+        <span class="n">expected_variants</span><span class="o">=</span><span class="n">_multiply</span><span class="p">(</span><span class="n">ppo_expr</span><span class="p">,</span> <span class="n">possible_variants_expr</span><span class="p">),</span>
+    <span class="p">)</span>
+
+    <span class="c1"># Get the coverage correction expression if a coverage model is provided.</span>
+    <span class="k">if</span> <span class="n">coverage_model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">cov_corr_expr</span> <span class="o">=</span> <span class="n">coverage_correction_expr</span><span class="p">(</span>
+            <span class="n">coverage_expr</span><span class="p">,</span>
+            <span class="n">coverage_model</span><span class="p">,</span>
+            <span class="n">low_coverage_expr</span><span class="o">=</span><span class="n">model_group_expr</span><span class="o">.</span><span class="n">high_or_low_coverage</span> <span class="o">==</span> <span class="s2">&quot;low&quot;</span><span class="p">,</span>
+            <span class="n">log10_coverage</span><span class="o">=</span><span class="n">log10_coverage</span><span class="p">,</span>
+            <span class="n">max_coverage_correction</span><span class="o">=</span><span class="n">max_coverage_correction</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="n">apply_expr</span> <span class="o">=</span> <span class="n">apply_expr</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span>
+            <span class="n">mu</span><span class="o">=</span><span class="n">apply_expr</span><span class="o">.</span><span class="n">mu</span> <span class="o">*</span> <span class="n">cov_corr_expr</span><span class="p">,</span>
+            <span class="n">expected_variants</span><span class="o">=</span><span class="n">_multiply</span><span class="p">(</span><span class="n">apply_expr</span><span class="o">.</span><span class="n">expected_variants</span><span class="p">,</span> <span class="n">cov_corr_expr</span><span class="p">),</span>
+            <span class="n">coverage_correction</span><span class="o">=</span><span class="n">cov_corr_expr</span><span class="p">,</span>
+        <span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">apply_expr</span></div>
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p></p>
+  </div>
+
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

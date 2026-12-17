@@ -1,0 +1,46 @@
+gnomad.utils.constraint.regional_mutation_rate
+==============================================
+
+
+Functions to model a regional mutation rate from de novo mutations.
+
+A regional mutation rate scales a site's expected variant count by how much more or
+less often sites like it mutate in its region than on average. As in Gnocchi
+(`Chen et al., Nature 2024 <https://doi.org/10.1038/s41586-023-06045-0>`_; code at
+https://github.com/atgu/gnomad_nc_constraint), one logistic model per trinucleotide
+context separates sites with a de novo mutation (DNM) from a sample of non-mutated
+sites, using regional genomic features of the window around each site. A window's
+rate is the model's prediction for the window divided by its prediction for the
+average window, and it is then normalized so that its expected-weighted mean over a
+set of sites is 1 in each context.
+
+The training rows are collected to the driver in one pass, and each context's model
+is fit there by scikit-learn's Newton solver. The objective is the log loss summed
+over the context's rows, plus an optional ridge penalty on the coefficients, a total
+for the context (see :func:`fit_regional_mutation_rate_models`). The penalty can be
+chosen by the held-out log loss of models fit on all but one fold of the training
+rows
+(:func:`tune_regional_mutation_rate_penalty` and
+:func:`choose_regional_mutation_rate_penalty`). Alternatively, as in Gnocchi, each
+context's features can first be screened one at a time
+(:func:`screen_regional_mutation_rate_features`), and only those associated with the
+label kept.
+
+The functions are used in this order:
+
+1. :func:`prepare_regional_mutation_rate_training_ht` builds the training Table.
+2. Optionally, :func:`screen_regional_mutation_rate_features` screens each context's
+   features one at a time, and the training Table is prepared again with only the
+   features kept.
+3. Optionally, :func:`tune_regional_mutation_rate_penalty` and
+   :func:`choose_regional_mutation_rate_penalty` choose the ridge penalty.
+4. :func:`fit_regional_mutation_rate_models` fits a model for each context.
+5. :func:`regional_mutation_rate_expr` gets each window's rate in each context.
+6. :func:`regional_mutation_rate_normalization_factors_agg_expr` aggregates each
+   context's normalization factor over a set of sites.
+7. :func:`normalize_regional_mutation_rate_expr` divides the rates by the factors.
+
+
+.. gnomad_automodulesummary:: gnomad.utils.constraint.regional_mutation_rate
+
+.. automodule:: gnomad.utils.constraint.regional_mutation_rate
